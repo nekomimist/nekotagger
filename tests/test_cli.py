@@ -264,6 +264,37 @@ def test_directory_numbered_policy_preserves_existing(
     assert (work / "a_1.txt").read_text(encoding="utf-8") == "long hair, 1girl\n"
 
 
+@pytest.mark.parametrize("policy", [[], ["--skip-existing"]], ids=["prompt-s", "flag"])
+def test_directory_skip_only_processes_missing_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, out = tmp_path / "images", tmp_path / "tags"
+    _save_image(root / "nested" / "a.png")
+    # The existing tag file should skip the JPEG before even trying to decode it.
+    (root / "nested" / "a.jpg").write_bytes(b"unreadable")
+    existing = out / "nested" / "a.txt"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"manually reviewed")
+    stdin = io.StringIO("s\n")
+    monkeypatch.setattr(stdin, "isatty", lambda: not policy)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    args = [str(root), "-r", "-o", str(out), *policy]
+
+    assert main(args) == 0
+    assert existing.read_bytes() == b"manually reviewed"
+    assert existing.with_name("a_1.txt").read_text(encoding="utf-8") == "long hair, 1girl\n"
+    log = capsys.readouterr().err
+    assert ("[s]kip existing" in log) == (not policy)
+    assert "Skipped 1 image" in log
+
+    stdin.seek(0)
+    monkeypatch.setattr(nekotagger.cli, "create_tagger", lambda *a, **kw: pytest.fail("loaded"))
+    assert main([*args, "--review-url", "http://unused/v1", "--review-model", "unused"]) == 0
+    assert "Skipped all 2" in capsys.readouterr().err
+    assert not existing.with_name("a_2.txt").exists()
+
+
 def test_bad_image_does_not_stop_directory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

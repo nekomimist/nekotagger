@@ -18,7 +18,6 @@ from nekotagger.output import (
     ConflictMode,
     OutputJob,
     plan_output_jobs,
-    resolve_output_conflicts,
     write_text_atomic,
 )
 from nekotagger.tag_filters import (
@@ -75,6 +74,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--numbered",
         action="store_true",
         help="preserve existing files and use _1, _2, ... names",
+    )
+    conflict_group.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="only process images whose output .txt file is missing",
     )
     parser.add_argument(
         "--tagger",
@@ -189,6 +193,8 @@ def _conflict_mode(args: argparse.Namespace) -> ConflictMode:
         return ConflictMode.OVERWRITE
     if args.numbered:
         return ConflictMode.NUMBERED
+    if args.skip_existing:
+        return ConflictMode.SKIP
     return ConflictMode.ASK
 
 
@@ -338,6 +344,7 @@ def _run_single_file(path: Path, args: argparse.Namespace) -> int:
         or args.same_dir
         or args.overwrite
         or args.numbered
+        or args.skip_existing
     ):
         raise InputError(
             "directory/output/conflict options cannot be used with a single image; "
@@ -393,13 +400,14 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
         input_root=root,
         output_root=output_root,
         same_dir=args.same_dir,
-    )
-    jobs = resolve_output_conflicts(
-        jobs,
         mode=_conflict_mode(args),
         stdin=sys.stdin,
         stderr=sys.stderr,
     )
+    skipped = len(sources) - len(jobs)
+    if not jobs:
+        print(f"Skipped all {skipped} image(s); output files already exist.", file=sys.stderr)
+        return 0
 
     tagger, threshold, prediction_filter, batch_size = _load_tagger(args)
     reviewer = _build_reviewer(args, tagger)
@@ -417,6 +425,9 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
     for batch in progress:
         loaded: list[tuple[OutputJob, Image.Image]] = []
         for job in batch:
+            if job.skip_existing and job.target.exists():
+                skipped += 1
+                continue
             try:
                 loaded.append((job, load_image(job.source)))
             except Exception as error:
@@ -442,8 +453,10 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
                     keep_underscores=args.keep_underscores,
                 )
                 try:
-                    write_text_atomic(job.target, f"{text}\n")
-                    written += 1
+                    if write_text_atomic(job.target, f"{text}\n", skip_existing=job.skip_existing):
+                        written += 1
+                    else:
+                        skipped += 1
                 except OSError as error:
                     failures.append((job.source, f"write to {job.target} failed: {error}"))
         finally:
@@ -451,6 +464,8 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
                 image.close()
 
     print(f"Wrote {written} tag file(s); {len(failures)} failed.", file=sys.stderr)
+    if skipped:
+        print(f"Skipped {skipped} image(s) with existing output files.", file=sys.stderr)
     for path, message in failures:
         print(f"  {path}: {message}", file=sys.stderr)
     if reviewer is not None and reviewer.failures:

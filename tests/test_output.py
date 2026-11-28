@@ -80,7 +80,7 @@ def test_prompt_applies_once_to_all_conflicts(tmp_path: Path) -> None:
 def test_noninteractive_conflict_requires_explicit_policy(tmp_path: Path) -> None:
     target = tmp_path / "a.txt"
     target.write_text("old", encoding="utf-8")
-    with pytest.raises(ConflictError, match="--overwrite or --numbered"):
+    with pytest.raises(ConflictError, match="--skip-existing"):
         resolve_output_conflicts(
             [OutputJob(tmp_path / "a.jpg", target)],
             mode=ConflictMode.ASK,
@@ -95,3 +95,14 @@ def test_atomic_write_replaces_existing_text(tmp_path: Path) -> None:
     write_text_atomic(target, "second\n")
     assert target.read_bytes() == b"second\n"
     assert not list(target.parent.glob(".*.tmp"))
+
+
+def test_skip_does_not_replace_output_created_after_planning(tmp_path: Path) -> None:
+    target = tmp_path / "image.txt"
+    [job] = resolve_output_conflicts(
+        [OutputJob(tmp_path / "image.png", target)], mode=ConflictMode.SKIP,
+    )
+    target.write_text("completed elsewhere", encoding="utf-8")
+    assert not write_text_atomic(job.target, "new", skip_existing=job.skip_existing)
+    assert target.read_text(encoding="utf-8") == "completed elsewhere"
+    assert not list(tmp_path.glob(".*.tmp"))

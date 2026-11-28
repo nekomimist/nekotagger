@@ -56,12 +56,18 @@ uv run nekotagger /data/images -r --output-dir /output
 uv run nekotagger /data/images -r --same-dir
 ```
 
-既存の `.txt` がある場合、対話端末では一度だけ、すべて上書きするか連番を付けるか
-中止するか確認します。非対話実行では次のどちらかを指定してください。
+既存の `.txt` がある場合、対話端末では一度だけ処理方法を確認します。
+`s` を選ぶと、出力先に `.txt` がない画像だけを処理します。途中から再開するときは
+`--skip-existing` を指定すると、確認を省いて同じ動作になります。出力済みの画像は
+taggerとVision LLMの両方でスキップします。
+
+ほかに上書き（`o`）、連番で保存（`n`）、中止（`a`）も選べます。
+非対話実行で既存の出力がある場合は、次のいずれかを指定します。
 
 ```bash
 uv run nekotagger /data/images -r --overwrite
 uv run nekotagger /data/images -r --numbered
+uv run nekotagger /data/images -r --skip-existing
 ```
 
 `--numbered` は `a_1.txt`, `a_2.txt` のように保存します。同じディレクトリに
