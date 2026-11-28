@@ -36,6 +36,7 @@ from nekotagger.types import (
     TagPrediction,
     VocabularyProvider,
 )
+from nekotagger.vision_review import VisionReviewer, reviewable_tags
 
 T = TypeVar("T")
 
@@ -147,8 +148,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--tag-metadata",
         type=Path,
         metavar="PARQUET",
-        help="use a local tags_dictionary.parquet for category filtering",
+        help="use a local tags_dictionary.parquet for category filtering or visual review",
     )
+    review = parser.add_argument_group("experimental visual review")
+    review.add_argument(
+        "--review-url",
+        metavar="BASE_URL",
+        help="enable two-pass tag review using this OpenAI-compatible vision API base URL",
+    )
+    review.add_argument("--review-model", metavar="MODEL", help="vision model ID for --review-url")
     parser.add_argument(
         "--version",
         action="version",
@@ -157,18 +165,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _validate_numeric_options(args: argparse.Namespace) -> None:
+def _validate_options(args: argparse.Namespace) -> None:
     if args.threshold is not None and not 0.0 <= args.threshold <= 1.0:
         raise InputError("--threshold must be between 0 and 1")
     if args.max_tags is not None and args.max_tags < 0:
         raise InputError("--max-tags must be 0 or greater")
     if args.batch_size is not None and args.batch_size <= 0:
         raise InputError("--batch-size must be greater than 0")
+    if (args.review_url is not None or args.review_model is not None) and not (
+        args.review_url and args.review_model and args.review_model.strip()
+    ):
+        raise InputError("--review-url and --review-model must be supplied together")
     if args.tag_metadata is not None and not (
-        args.exclude_category or args.exclude_named
+        args.exclude_category or args.exclude_named or args.review_url
     ):
         raise InputError(
-            "--tag-metadata requires --exclude-category or --exclude-named"
+            "--tag-metadata requires --exclude-category or --exclude-named or --review-url"
         )
 
 
@@ -312,6 +324,13 @@ def _predict_batch(
     ]
 
 
+def _build_reviewer(args: argparse.Namespace, tagger: Tagger) -> VisionReviewer | None:
+    if args.review_url is None:
+        return None
+    eligible = reviewable_tags(tagger, args.tag_metadata)
+    return VisionReviewer(args.review_url, args.review_model, eligible)
+
+
 def _run_single_file(path: Path, args: argparse.Namespace) -> int:
     if (
         args.recursive
@@ -330,23 +349,27 @@ def _run_single_file(path: Path, args: argparse.Namespace) -> int:
         raise InputError(f"failed to open image {path}: {error}") from error
     try:
         tagger, threshold, prediction_filter, _ = _load_tagger(args)
+        reviewer = _build_reviewer(args, tagger)
         predictions = _predict_batch(
             tagger,
             [image],
             threshold=threshold,
             prediction_filter=prediction_filter,
         )
+        if len(predictions) != 1:
+            raise ModelError(f"tagger returned {len(predictions)} results for one image")
+        result = predictions[0]
+        if reviewer is not None:
+            result = reviewer.apply(path, image, result)
     finally:
         image.close()
-    if len(predictions) != 1:
-        raise ModelError(f"tagger returned {len(predictions)} results for one image")
     print(
         _format_predictions(
-            predictions[0],
+            result,
             keep_underscores=args.keep_underscores,
         )
     )
-    return 0
+    return 1 if reviewer is not None and reviewer.failures else 0
 
 
 def _iter_batches(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
@@ -379,6 +402,7 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
     )
 
     tagger, threshold, prediction_filter, batch_size = _load_tagger(args)
+    reviewer = _build_reviewer(args, tagger)
     failures: list[tuple[Path, str]] = []
     written = 0
     batches = _iter_batches(jobs, batch_size)
@@ -388,7 +412,7 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
         unit="batch",
         desc="Tagging",
         file=sys.stderr,
-        disable=not sys.stderr.isatty(),
+        disable=reviewer is not None or not sys.stderr.isatty(),
     )
     for batch in progress:
         loaded: list[tuple[OutputJob, Image.Image]] = []
@@ -410,7 +434,9 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
                 raise ModelError(
                     f"tagger returned {len(predictions)} results for {len(loaded)} images"
                 )
-            for (job, _), image_predictions in zip(loaded, predictions, strict=True):
+            for (job, image), image_predictions in zip(loaded, predictions, strict=True):
+                if reviewer is not None:
+                    image_predictions = reviewer.apply(job.source, image, image_predictions)
                 text = _format_predictions(
                     image_predictions,
                     keep_underscores=args.keep_underscores,
@@ -427,11 +453,17 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
     print(f"Wrote {written} tag file(s); {len(failures)} failed.", file=sys.stderr)
     for path, message in failures:
         print(f"  {path}: {message}", file=sys.stderr)
+    if reviewer is not None and reviewer.failures:
+        print(
+            f"Review failed for {reviewer.failures} image(s); kept original tags.",
+            file=sys.stderr,
+        )
+        return 1
     return 1 if failures else 0
 
 
 def run(args: argparse.Namespace) -> int:
-    _validate_numeric_options(args)
+    _validate_options(args)
     input_path = args.input.expanduser().resolve()
     if not input_path.exists():
         raise InputError(f"input does not exist: {input_path}")

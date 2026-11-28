@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -11,6 +13,7 @@ from nekotagger.cli import main
 from nekotagger.tag_filters import NAMED_CATEGORIES, TagCategory
 from nekotagger.tag_metadata import CategoryLookup
 from nekotagger.types import TagPrediction
+from nekotagger.vision_review import ReviewError, VisionReviewer
 
 
 class FakeTagger:
@@ -279,12 +282,63 @@ def test_bad_image_does_not_stop_directory(
     assert "b.jpg: image load failed" in capsys.readouterr().err
 
 
+def test_directory_review_applies_only_approved_changes_and_stops_before_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, out = tmp_path / "images", tmp_path / "out"
+    for name in ("a", "b", "c", "d"):
+        _save_image(root / f"{name}.png")
+    out.mkdir()
+    (out / "c.txt").write_text("existing", encoding="utf-8")
+    monkeypatch.setattr(nekotagger.cli, "reviewable_tags", lambda *args: {"long_hair"})
+
+    def propose(self: VisionReviewer, url: str, candidates: list[str]) -> dict[str, str]:
+        assert candidates == ["long_hair"]
+        return {"long_hair": "The hair ends at the chin."}
+
+    monkeypatch.setattr(VisionReviewer, "_propose", propose)
+    stdin = io.StringIO("1\n\nq\n")
+    monkeypatch.setattr(stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    args = [
+        str(root), "-o", str(out), "--overwrite", "--batch-size", "4",
+        "--review-url", "http://test/v1", "--review-model", "vision",
+    ]
+    assert main(args) == 1
+    assert (out / "a.txt").read_text(encoding="utf-8") == "1girl\n"
+    assert (out / "b.txt").read_text(encoding="utf-8") == "long hair, 1girl\n"
+    assert (out / "c.txt").read_text(encoding="utf-8") == "existing"
+    assert not (out / "d.txt").exists()
+
+
+def test_single_image_failed_review_still_emits_original_tags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    image = tmp_path / "img.png"
+    _save_image(image)
+    monkeypatch.setattr(nekotagger.cli, "reviewable_tags", lambda *args: {"long_hair"})
+
+    def fail(self: VisionReviewer, url: str, candidates: list[str]) -> dict[str, str]:
+        raise ReviewError("server unavailable")
+
+    monkeypatch.setattr(VisionReviewer, "_propose", fail)
+    assert main([str(image), "--review-url", "http://test/v1", "--review-model", "vision"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "long hair, 1girl\n"
+    assert "server unavailable" in captured.err
+
+
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
         (["--threshold", "1.1"], "--threshold must be between 0 and 1"),
         (["--max-tags", "-1"], "--max-tags must be 0 or greater"),
         (["--batch-size", "0"], "--batch-size must be greater than 0"),
+        (["--review-model", "model"], "--review-url and --review-model must be supplied together"),
+        (["--review-url", "http://test"], "--review-url and --review-model must be supplied"),
         (
             ["--tag-metadata", "tags.parquet"],
             "--tag-metadata requires --exclude-category or --exclude-named",
