@@ -14,6 +14,7 @@ from tqdm import tqdm
 from nekotagger import __version__
 from nekotagger.errors import InputError, ModelError, NekoTaggerError
 from nekotagger.images import discover_images, load_image
+from nekotagger.inference import default_batch_size, predict_batch, prediction_names
 from nekotagger.output import (
     ConflictMode,
     OutputJob,
@@ -203,11 +204,7 @@ def _format_predictions(
     *,
     keep_underscores: bool,
 ) -> str:
-    names = [
-        prediction.name if keep_underscores else prediction.name.replace("_", " ")
-        for prediction in predictions
-    ]
-    return ", ".join(names)
+    return ", ".join(prediction_names(predictions, keep_underscores=keep_underscores))
 
 
 def _build_prediction_filter(
@@ -303,31 +300,13 @@ def _load_tagger(
     max_tags = None if configured_max == 0 else configured_max
     batch_size = args.batch_size
     if batch_size is None:
-        batch_size = 4 if tagger.active_device.startswith("cuda:") else 1
+        batch_size = default_batch_size(tagger)
     print(
         f"Using {tagger.name} on {tagger.active_device}",
         file=sys.stderr,
     )
     prediction_filter = _build_prediction_filter(args, tagger, max_tags)
     return tagger, threshold, prediction_filter, int(batch_size)
-
-
-def _predict_batch(
-    tagger: Tagger,
-    images: Sequence[Image.Image],
-    *,
-    threshold: float,
-    prediction_filter: PredictionFilter,
-) -> list[list[TagPrediction]]:
-    raw_predictions = tagger.predict_batch(
-        images,
-        threshold=threshold,
-        max_tags=None if prediction_filter.has_exclusions else prediction_filter.max_tags,
-    )
-    return [
-        prediction_filter.apply(predictions)
-        for predictions in raw_predictions
-    ]
 
 
 def _build_reviewer(args: argparse.Namespace, tagger: Tagger) -> VisionReviewer | None:
@@ -357,7 +336,7 @@ def _run_single_file(path: Path, args: argparse.Namespace) -> int:
     try:
         tagger, threshold, prediction_filter, _ = _load_tagger(args)
         reviewer = _build_reviewer(args, tagger)
-        predictions = _predict_batch(
+        predictions = predict_batch(
             tagger,
             [image],
             threshold=threshold,
@@ -435,7 +414,7 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
         if not loaded:
             continue
         try:
-            predictions = _predict_batch(
+            predictions = predict_batch(
                 tagger,
                 [image for _, image in loaded],
                 threshold=threshold,

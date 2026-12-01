@@ -40,6 +40,24 @@ def _next_numbered_path(path: Path, unavailable: set[Path], *, check_disk: bool 
         number += 1
 
 
+def _output_jobs(
+    sources: list[Path],
+    *,
+    input_root: Path,
+    output_root: Path,
+    same_dir: bool,
+) -> list[OutputJob]:
+    jobs: list[OutputJob] = []
+    for source in sources:
+        if same_dir:
+            target = source.with_suffix(".txt")
+        else:
+            relative = source.relative_to(input_root).with_suffix(".txt")
+            target = output_root / relative
+        jobs.append(OutputJob(source=source, target=target))
+    return jobs
+
+
 def plan_output_jobs(
     sources: list[Path],
     *,
@@ -51,16 +69,14 @@ def plan_output_jobs(
     stderr: TextIO = sys.stderr,
 ) -> list[OutputJob]:
     """Map images to unique .txt targets while retaining relative structure."""
-
-    jobs: list[OutputJob] = []
-    for source in sources:
-        if same_dir:
-            target = source.with_suffix(".txt")
-        else:
-            relative = source.relative_to(input_root).with_suffix(".txt")
-            target = output_root / relative
-        jobs.append(OutputJob(source=source, target=target))
+    jobs = _output_jobs(sources, input_root=input_root, output_root=output_root, same_dir=same_dir)
     return resolve_output_conflicts(jobs, mode=mode, stdin=stdin, stderr=stderr)
+
+
+def stable_output_jobs(sources: list[Path], *, root: Path, output_root: Path) -> list[OutputJob]:
+    """Return the CLI resume mapping without consulting existing tag files."""
+    jobs = _output_jobs(sources, input_root=root, output_root=output_root, same_dir=False)
+    return _unique_targets(jobs, check_disk=False)
 
 
 def _unique_targets(jobs: list[OutputJob], *, check_disk: bool) -> list[OutputJob]:

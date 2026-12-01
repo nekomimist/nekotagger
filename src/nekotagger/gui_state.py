@@ -1,0 +1,112 @@
+"""Tags, edits, and sidecar files for the desktop editor."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from nekotagger.errors import ConflictError, InputError
+from nekotagger.output import OutputJob, write_text_atomic
+from nekotagger.tag_filters import normalize_tag_name
+from nekotagger.types import TagPrediction
+
+EditOperation = Literal["add", "remove", "rename"]
+Stage = Literal["idle", "queued", "running", "done", "failed"]
+Tags = tuple[str, ...]
+
+
+@dataclass(slots=True)
+class ImageRow:
+    job: OutputJob
+    name: str
+    saved_bytes: bytes | None = None
+    saved_tags: Tags | None = None
+    draft: Tags | None = None
+    predictions: tuple[TagPrediction, ...] | None = None
+    keep_underscores: bool = False
+    proposals: dict[str, str] = field(default_factory=dict)
+    dismissed: frozenset[str] = frozenset()
+    tagger: Stage = "idle"
+    review: Stage = "idle"
+    request: int = 0
+    tag_error: str = ""
+    review_error: str = ""
+    file_error: str = ""
+    save_error: str = ""
+
+    @property
+    def dirty(self) -> bool:
+        return not self.file_error and self.draft is not None and self.draft != self.saved_tags
+
+    def pending_proposals(self) -> list[tuple[str, str]]:
+        tags = {normalize_tag_name(tag) for tag in self.draft or ()} - self.dismissed
+        return [
+            (tag, reason)
+            for tag, reason in self.proposals.items()
+            if normalize_tag_name(tag) in tags
+        ]
+
+
+def parse_tags(data: bytes) -> Tags:
+    tags = tuple(tag.strip() for tag in data.decode("utf-8-sig").split(",") if tag.strip())
+    for tag in tags:
+        validate_tag(tag)
+    return tags
+
+
+def read_row(job: OutputJob, root: Path) -> ImageRow:
+    row = ImageRow(job, job.source.relative_to(root).as_posix())
+    try:
+        data = job.target.read_bytes()
+        row.draft = row.saved_tags = parse_tags(data)
+        row.saved_bytes = data
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, InputError) as error:
+        row.file_error = str(error)
+    return row
+
+
+def validate_tag(tag: str) -> str:
+    tag = tag.strip()
+    if not tag or "," in tag or not tag.isprintable():
+        raise InputError("空のタグや、カンマ・制御文字を含むタグは使えません。")
+    return tag
+
+
+def edit_tags(tags: Tags, operation: EditOperation, tag: str, replacement: str = "") -> Tags:
+    key = normalize_tag_name(tag)
+    keys = tuple(map(normalize_tag_name, tags))
+    if operation == "add":
+        return tags if key in keys else (*tags, tag)
+    if operation == "remove":
+        return tuple(value for value, value_key in zip(tags, keys, strict=True) if value_key != key)
+    new_key = normalize_tag_name(replacement)
+    if key not in keys:
+        return tags
+    if new_key != key and new_key in keys:
+        return edit_tags(tags, "remove", tag)
+    first = keys.index(key)
+    return tuple(
+        replacement if index == first else value
+        for index, (value, value_key) in enumerate(zip(tags, keys, strict=True))
+        if value_key != key or index == first
+    )
+
+
+def save_tags(target: Path, tags: Tags, previous: bytes | None) -> bytes:
+    """Write the draft if the tag file still matches what the editor last read."""
+    text = ", ".join(tags) + "\n"
+    for tag in tags:
+        validate_tag(tag)
+    if previous is not None:
+        try:
+            changed = target.read_bytes() != previous
+        except FileNotFoundError:
+            changed = True
+        if changed:
+            raise ConflictError("タグファイルに外部から変更がありました。開き直してください。")
+    if not write_text_atomic(target, text, skip_existing=previous is None):
+        raise ConflictError("タグファイルが外部で作成されました。開き直してください。")
+    return text.encode("utf-8")

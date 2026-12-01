@@ -1,0 +1,899 @@
+"""Desktop image table, tag editing, and save workflow."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from queue import Empty
+from threading import Event
+
+from PySide6.QtCore import QModelIndex, QSettings, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nekotagger.errors import InputError
+from nekotagger.gui_settings import SettingsDialog, save_inference_settings
+from nekotagger.gui_state import (
+    EditOperation,
+    ImageRow,
+    Tags,
+    edit_tags,
+    validate_tag,
+)
+from nekotagger.gui_table import (
+    CHECK,
+    FILE,
+    REVIEW,
+    TAGS,
+    THUMBNAIL,
+    ImageFilter,
+    ImageTable,
+    ImageTableModel,
+    TagChips,
+    row_status,
+)
+from nekotagger.gui_workers import (
+    AnalysisSettings,
+    Background,
+    Folder,
+    FullImageResult,
+    ImageTask,
+    PreviewResult,
+    ReviewResult,
+    SaveResult,
+    SaveTask,
+    ScanResult,
+    TagResult,
+)
+from nekotagger.gui_zoom import ImagePreviewDialog
+from nekotagger.inference import prediction_names
+from nekotagger.tag_filters import normalize_tag_name
+
+EDIT_ACTIONS: tuple[EditOperation, ...] = ("add", "remove", "rename")
+PENDING = {"queued", "running"}
+
+
+@dataclass(frozen=True, slots=True)
+class Edit:
+    index: int
+    draft: Tags | None
+    dismissed: frozenset[str]
+    request: int
+
+
+def _plain_label(text: str = "") -> QLabel:
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    return label
+
+
+def _size_tag_list(widget: QListWidget, minimum_rows: int) -> None:
+    rows = max(1, widget.count())
+    row_height = widget.sizeHintForRow(0) if widget.count() else widget.fontMetrics().height()
+    border = 2 * widget.frameWidth() + 5
+    widget.setMaximumHeight(rows * row_height + border)
+    widget.setMinimumHeight(min(rows, minimum_rows) * row_height + border)
+
+
+class MainWindow(QMainWindow):
+    def __init__(
+        self,
+        *,
+        settings: AnalysisSettings | None = None,
+        settings_store: QSettings | None = None,
+        output_root: Path | None = None,
+        recursive: bool = False,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle("nekotagger")
+        self.resize(1250, 760)
+        self.setMinimumSize(790, 530)
+        self.settings = settings or AnalysisSettings()
+        self.settings_store = settings_store
+        self.output_root = output_root
+        self.folder: Folder | None = None
+        self.background = Background()
+        self.history: list[list[Edit]] = []
+        self.preview_pending: set[int] = set()
+        self.preview_unavailable: set[int] = set()
+        self.zoom_request = 0
+        self.zoom_dialog: ImagePreviewDialog | None = None
+        self.scanning = False
+        self.saving = False
+        self.batch = False
+        self.notice = ""
+
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(12, 10, 12, 8)
+        layout.setSpacing(9)
+        toolbar = QHBoxLayout()
+        layout.addLayout(toolbar)
+        self.open_button = QPushButton("フォルダーを開く…")
+        self.open_button.clicked.connect(self._choose_folder)
+        toolbar.addWidget(self.open_button)
+        self.output_button = QPushButton("出力先…")
+        output_menu = QMenu(self.output_button)
+        output_menu.addAction("画像と同じフォルダー", self._use_image_folder)
+        output_menu.addAction("別のフォルダー…", self._choose_output)
+        self.output_button.setMenu(output_menu)
+        toolbar.addWidget(self.output_button)
+        self.recursive = QCheckBox("サブフォルダーも含める")
+        self.recursive.setChecked(recursive)
+        toolbar.addWidget(self.recursive)
+        toolbar.addStretch()
+        self.progress = _plain_label()
+        toolbar.addWidget(self.progress)
+        configure = QPushButton("推論設定…")
+        configure.clicked.connect(self._configure)
+        toolbar.addWidget(configure)
+        self.path_label = _plain_label("画像フォルダーを開いてください")
+        self.path_label.setMinimumWidth(0)
+        self.path_label.setWordWrap(True)
+        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.path_label)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        layout.addWidget(splitter, 1)
+        image_list = QWidget()
+        list_layout = QVBoxLayout(image_list)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        splitter.addWidget(image_list)
+        action_bar = QHBoxLayout()
+        list_layout.addLayout(action_bar)
+        self.selection_count = _plain_label()
+        action_bar.addWidget(self.selection_count)
+        action_bar.addStretch()
+        self.filter_box = QComboBox()
+        self.filter_box.setAccessibleName("ファイルの絞り込み")
+        self.filter_box.addItems(("すべての画像", "削除候補あり", "未保存", "処理エラー"))
+        action_bar.addWidget(self.filter_box)
+        self.batch_button = QPushButton("一括編集")
+        self.batch_button.clicked.connect(self._toggle_batch)
+        action_bar.addWidget(self.batch_button)
+        self.analyze_button = QToolButton()
+        self.analyze_button.setText("選択画像を解析")
+        self.analyze_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.analyze_button.setToolTip("LLM 設定済みのとき、タグがある画像はレビューだけ行います。")
+        self.analyze_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        analysis_menu = QMenu(self.analyze_button)
+        self.retag_action = analysis_menu.addAction("Tagger から再解析", self._retag_selected)
+        self.analyze_button.setMenu(analysis_menu)
+        self.analyze_button.clicked.connect(self._analyze_selected)
+        action_bar.addWidget(self.analyze_button)
+
+        self.model = ImageTableModel(self)
+        self.filtered = ImageFilter(self.model)
+        self.view = ImageTable()
+        self.view.setAccessibleName("画像とタグの一覧")
+        self.view.setModel(self.filtered)
+        self.view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.view.setAlternatingRowColors(True)
+        self.view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.view.setIconSize(QSize(94, 63))
+        self.view.setShowGrid(False)
+        self.view.verticalHeader().hide()
+        self.view.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.view.verticalHeader().setDefaultSectionSize(75)
+        header = self.view.horizontalHeader()
+        header.setMinimumSectionSize(28)
+        for column, width in ((CHECK, 30), (THUMBNAIL, 102), (FILE, 177)):
+            header.resizeSection(column, width)
+        header.setSectionResizeMode(CHECK, QHeaderView.ResizeMode.Fixed)
+        for column in (TAGS, REVIEW):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+            self.view.setItemDelegateForColumn(column, TagChips(self.view))
+        list_layout.addWidget(self.view)
+
+        editor_scroll = QScrollArea()
+        editor_scroll.setWidgetResizable(True)
+        editor_scroll.setMinimumWidth(280)
+        splitter.addWidget(editor_scroll)
+        editor = QWidget()
+        editor_layout = QVBoxLayout(editor)
+        self.editor_title = _plain_label("タグ編集")
+        title_font = self.editor_title.font()
+        title_font.setBold(True)
+        title_font.setPointSize(title_font.pointSize() + 2)
+        self.editor_title.setFont(title_font)
+        self.editor_title.setWordWrap(True)
+        editor_layout.addWidget(self.editor_title)
+        self.editor_info = _plain_label()
+        self.editor_info.setWordWrap(True)
+        self.editor_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        editor_layout.addWidget(self.editor_info)
+        self.preview = _plain_label()
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setFixedHeight(140)
+        editor_layout.addWidget(self.preview)
+        self.zoom = QPushButton("プレビューを拡大")
+        self.zoom.clicked.connect(self._zoom)
+        editor_layout.addWidget(self.zoom)
+        self.saved_label = _plain_label("保存するタグ")
+        editor_layout.addWidget(self.saved_label)
+        self.saved_list = QListWidget()
+        self.saved_list.setAccessibleName("保存するタグ")
+        self.saved_list.setUniformItemSizes(True)
+        self.saved_list.itemClicked.connect(self._pick_tag)
+        self.saved_list.itemDoubleClicked.connect(self._rename_tag)
+        editor_layout.addWidget(self.saved_list, 2)
+        self.use_predictions = QPushButton("予測タグで置き換える…")
+        self.use_predictions.clicked.connect(self._replace_with_predictions)
+        editor_layout.addWidget(self.use_predictions)
+
+        review_label = _plain_label("LLM の削除候補")
+        editor_layout.addWidget(review_label)
+        self.proposals = QListWidget()
+        self.proposals.setAccessibleName("LLM の削除候補")
+        self.proposals.setUniformItemSizes(True)
+        self.proposals.currentItemChanged.connect(self._review_item_changed)
+        editor_layout.addWidget(self.proposals, 1)
+        self.reason = _plain_label()
+        self.reason.setWordWrap(True)
+        self.reason.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        editor_layout.addWidget(self.reason)
+        review_actions = QHBoxLayout()
+        self.keep = QPushButton("保持")
+        self.remove = QPushButton("削除")
+        self.keep.clicked.connect(lambda: self._review_decision(keep=True))
+        self.remove.clicked.connect(lambda: self._review_decision(keep=False))
+        review_actions.addStretch()
+        review_actions.addWidget(self.keep)
+        review_actions.addWidget(self.remove)
+        editor_layout.addLayout(review_actions)
+        self.review_widgets = (review_label, self.proposals, self.reason, self.keep, self.remove)
+        for tags in (self.saved_list, self.proposals):
+            # Let the viewport and the explicit row bounds determine the list heights.
+            tags.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+
+        self.edit_form = QWidget()
+        form = QFormLayout(self.edit_form)
+        form.setContentsMargins(0, 5, 0, 0)
+        self.operation = QComboBox()
+        self.operation.addItems(("追加", "削除", "リネーム"))
+        self.operation.currentIndexChanged.connect(self._refresh_edit_plan)
+        form.addRow("操作", self.operation)
+        self.tag_input = QLineEdit()
+        self.tag_input.setPlaceholderText("タグ名")
+        self.tag_input.textChanged.connect(self._refresh_edit_plan)
+        self.tag_input.returnPressed.connect(self._apply_edit)
+        form.addRow("タグ", self.tag_input)
+        self.replacement = QLineEdit()
+        self.replacement.textChanged.connect(self._refresh_edit_plan)
+        self.replacement.returnPressed.connect(self._apply_edit)
+        self.replacement_label = _plain_label("変更後")
+        self.replacement_label.setBuddy(self.replacement)
+        form.addRow(self.replacement_label, self.replacement)
+        edit_actions = QHBoxLayout()
+        self.impact = _plain_label()
+        edit_actions.addWidget(self.impact, 1)
+        self.apply_edit = QPushButton("反映")
+        self.apply_edit.clicked.connect(self._apply_edit)
+        edit_actions.addWidget(self.apply_edit)
+        form.addRow(edit_actions)
+        editor_layout.addWidget(self.edit_form)
+        editor_layout.addStretch()
+        editor_scroll.setWidget(editor)
+        splitter.setStretchFactor(0, 1)
+        splitter.setSizes([895, 330])
+
+        footer = QHBoxLayout()
+        layout.addLayout(footer)
+        self.status = _plain_label()
+        footer.addWidget(self.status, 1)
+        self.undo_button = QPushButton("元に戻す")
+        self.undo_button.clicked.connect(self._undo)
+        footer.addWidget(self.undo_button)
+        self.save_button = QPushButton("保存")
+        self.save_button.clicked.connect(self._save)
+        footer.addWidget(self.save_button)
+        QShortcut(QKeySequence.StandardKey.Undo, self).activated.connect(self._undo)
+        QShortcut(QKeySequence.StandardKey.Save, self).activated.connect(self._save)
+        QShortcut(QKeySequence.StandardKey.Open, self).activated.connect(self._choose_folder)
+
+        self.view.selectionModel().selectionChanged.connect(self._selection_changed)
+        self.view.selectionModel().currentRowChanged.connect(self._refresh_editor)
+        self.filter_box.currentIndexChanged.connect(self._set_filter)
+        self.recursive.toggled.connect(self._change_recursion)
+        self.timer = QTimer(self)
+        self.timer.setInterval(45)
+        self.timer.timeout.connect(self._poll)
+        self.timer.start()
+        self._refresh_editor()
+        self._refresh_status()
+
+    def _configure(self) -> None:
+        dialog = SettingsDialog(self.settings, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.settings = dialog.settings
+            self.notice = "推論設定を更新しました。次に開始する解析から適用します。"
+            if self.settings_store is not None:
+                if save_inference_settings(self.settings_store, self.settings):
+                    self.notice = "推論設定を保存しました。次に開始する解析から適用します。"
+                else:
+                    self.notice = "設定の保存に失敗しました。今回の起動中は変更を適用します。"
+            self._refresh_status()
+
+    def _choose_folder(self) -> None:
+        if self.saving:
+            return
+        start = str(self.folder.root) if self.folder else str(Path.cwd())
+        folder = QFileDialog.getExistingDirectory(self, "画像フォルダーを開く", start)
+        if folder:
+            self.open_folder(Path(folder))
+
+    def _choose_output(self) -> None:
+        if self.saving:
+            return
+        start = str(self.folder.output) if self.folder else str(Path.cwd())
+        output = QFileDialog.getExistingDirectory(self, "タグの出力先を選ぶ", start)
+        if output:
+            self._set_output(Path(output))
+
+    def _use_image_folder(self) -> None:
+        self._set_output(None)
+
+    def _set_output(self, output: Path | None) -> None:
+        if output != self.output_root and not self.saving and self._confirm_discard():
+            self.output_root = output
+            if self.folder:
+                self._start_scan(self.folder.root)
+            else:
+                self.path_label.setText(
+                    f"出力先  {output}" if output else "画像フォルダーを開いてください"
+                )
+
+    def _change_recursion(self, enabled: bool) -> None:
+        if self.folder is None or self.folder.recursive == enabled:
+            return
+        if not self.saving and self._confirm_discard():
+            self._start_scan(self.folder.root)
+        else:
+            with QSignalBlocker(self.recursive):
+                self.recursive.setChecked(self.folder.recursive)
+
+    def open_folder(self, path: Path) -> None:
+        if not self.saving and self._confirm_discard():
+            self._start_scan(path)
+
+    def _start_scan(self, path: Path) -> None:
+        root = path.expanduser().absolute()
+        output = self.output_root.expanduser().absolute() if self.output_root else root
+        if self.folder is not None:
+            self.folder.stopped.set()
+        self.folder = Folder(root, output, self.recursive.isChecked(), Event())
+        self.history.clear()
+        self.preview_pending.clear()
+        self.preview_unavailable.clear()
+        self.scanning = True
+        self.batch = False
+        self.notice = ""
+        self.path_label.setText(f"{root}    →    {output}" if root != output else str(root))
+        self.model.reset_rows([])
+        self.background.scan(self.folder)
+        self._refresh_editor()
+        self._refresh_status()
+
+    def _confirm_discard(self) -> bool:
+        if not any(row.dirty for row in self.model.rows):
+            return True
+        answer = QMessageBox.question(
+            self,
+            "未保存のタグ",
+            "未保存のタグを破棄しますか?",
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return answer == QMessageBox.StandardButton.Discard
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.saving or not self._confirm_discard():
+            event.ignore()
+            return
+        if self.zoom_dialog is not None:
+            self.zoom_dialog.reject()
+        self.timer.stop()
+        if self.folder:
+            self.folder.stopped.set()
+        self.background.close()
+        super().closeEvent(event)
+
+    def _request_analysis(self, indexes: list[int], *, review_existing: bool = False) -> None:
+        if not self.folder or self.saving:
+            return
+        tag_tasks = []
+        review_tasks = []
+        changed = set()
+        for index in indexes:
+            row = self.model.rows[index]
+            if row.tagger in PENDING or row.review in PENDING:
+                continue
+            row.request += 1
+            row.review_error = ""
+            row.proposals.clear()
+            row.dismissed = frozenset()
+            task = ImageTask(index, row.request, row.job.source)
+            if review_existing and self.settings.review_url and row.draft:
+                row.review = "queued"
+                review_tasks.append((task, row.draft))
+            else:
+                row.tagger = "queued"
+                row.review = "idle"
+                row.tag_error = ""
+                row.predictions = None
+                tag_tasks.append(task)
+            changed.add(index)
+        if tag_tasks:
+            self.background.analyze(self.folder, tag_tasks, self.settings)
+        if review_tasks:
+            self.background.review(self.folder, review_tasks, self.settings)
+        if changed:
+            self.notice = ""
+            self._rows_changed(changed)
+
+    def _analyze_selected(self) -> None:
+        self._request_analysis(sorted(self.model.selected), review_existing=True)
+
+    def _retag_selected(self) -> None:
+        self._request_analysis(sorted(self.model.selected))
+
+    def _poll(self) -> None:
+        changed: set[int] = set()
+        preview_only: set[int] = set()
+        for _ in range(64):
+            try:
+                result = self.background.results.get_nowait()
+            except Empty:
+                break
+            if result.folder is not self.folder:
+                continue
+            if isinstance(result, ScanResult):
+                self._scan_done(result)
+            elif isinstance(result, PreviewResult):
+                self._preview_done(result)
+                preview_only.add(result.index)
+            elif isinstance(result, FullImageResult):
+                self._full_image_done(result)
+            elif isinstance(result, SaveResult):
+                changed.update(self._save_done(result))
+            elif isinstance(result, TagResult | ReviewResult):
+                index = result.task.index
+                row = self.model.rows[index]
+                if result.task.request != row.request:
+                    continue
+                if isinstance(result, TagResult):
+                    self._tag_done(row, result)
+                else:
+                    self._review_done(row, result)
+                changed.add(index)
+        if changed:
+            self._rows_changed(changed)
+        for index in preview_only:
+            thumb = self.model.index(index, THUMBNAIL)
+            self.model.dataChanged.emit(thumb, thumb, [Qt.ItemDataRole.DecorationRole])
+        if self._focused() in preview_only:
+            self._show_preview()
+        self._request_previews()
+
+    def _scan_done(self, result: ScanResult) -> None:
+        self.scanning = False
+        self.notice = result.error or ("対象の画像がありません。" if not result.rows else "")
+        self.filter_box.setCurrentIndex(0)
+        self.model.reset_rows(result.rows)
+        if result.rows:
+            self.view.setCurrentIndex(self.filtered.index(0, FILE))
+        self._refresh_editor()
+        self._refresh_status()
+        self._request_analysis(
+            [
+                index
+                for index, row in enumerate(result.rows)
+                if row.draft is None and not row.file_error
+            ]
+        )
+
+    @staticmethod
+    def _tag_done(row: ImageRow, result: TagResult) -> None:
+        if result.predictions is None or result.settings is None:
+            row.tagger, row.tag_error = "failed", result.error
+            return
+        row.tagger = "done"
+        row.predictions = result.predictions
+        row.keep_underscores = result.settings.keep_underscores
+        if row.draft is None:
+            row.draft = prediction_names(
+                result.predictions, keep_underscores=result.settings.keep_underscores
+            )
+        row.review = "queued" if result.settings.review_url else "idle"
+
+    @staticmethod
+    def _review_done(row: ImageRow, result: ReviewResult) -> None:
+        if result.error:
+            row.review, row.review_error = "failed", result.error
+        elif result.proposals is None:
+            row.review = "running"
+        else:
+            row.review, row.proposals = "done", result.proposals
+
+    def _request_previews(self) -> None:
+        if not self.folder or not self.filtered.rowCount() or len(self.preview_pending) >= 16:
+            return
+        focused = self._focused()
+        first = max(0, self.view.rowAt(0))
+        end = self.view.rowAt(self.view.viewport().height() - 1)
+        if end < 0:
+            end = first + self.view.viewport().height() // 75
+        indexes = [
+            self.filtered.mapToSource(self.filtered.index(i, FILE)).row()
+            for i in range(first, min(end + 3, self.filtered.rowCount()))
+        ]
+        if focused is not None:
+            indexes.insert(0, focused)
+        for index in indexes:
+            if (
+                index in self.model.previews
+                or index in self.preview_pending
+                or (index in self.preview_unavailable)
+            ):
+                continue
+            self.preview_pending.add(index)
+            self.background.preview(self.folder, index, self.model.rows[index].job.source)
+            if len(self.preview_pending) >= 16:
+                break
+
+    def _preview_done(self, result: PreviewResult) -> None:
+        self.preview_pending.discard(result.index)
+        pixmap = QPixmap()
+        if result.data is not None and pixmap.loadFromData(result.data):
+            self.model.previews[result.index] = pixmap
+            if len(self.model.previews) > 112:
+                self.model.previews.popitem(last=False)
+        else:
+            self.preview_unavailable.add(result.index)
+
+    def _show_preview(self) -> None:
+        index = self._focused()
+        pixmap = self.model.previews.get(index) if index is not None else None
+        self.zoom.setEnabled(index is not None and index not in self.preview_unavailable)
+        if index is not None and pixmap is not None and not self.batch:
+            self.model.previews.move_to_end(index)
+            self.preview.setPixmap(
+                pixmap.scaled(
+                    280,
+                    136,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            message = "画像を読み込めません" if index in self.preview_unavailable else ""
+            self.preview.setText(message)
+
+    def _zoom(self) -> None:
+        index = self._focused()
+        if index is None or self.folder is None or self.zoom_dialog is not None:
+            return
+        row = self.model.rows[index]
+        dialog = ImagePreviewDialog(row.name, self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.zoom_request += 1
+        self.zoom_dialog = dialog
+        cancelled = Event()
+
+        def closed() -> None:
+            cancelled.set()
+            self.zoom_dialog = None
+
+        dialog.finished.connect(closed)
+        self.background.full_image(self.folder, self.zoom_request, row.job.source, cancelled)
+        dialog.open()
+
+    def _full_image_done(self, result: FullImageResult) -> None:
+        dialog = self.zoom_dialog
+        if dialog is None or result.request != self.zoom_request:
+            return
+        if result.pixels is None:
+            dialog.show_error(result.error)
+        else:
+            dialog.show_image(result.size, result.pixels)
+
+    def _focused(self) -> int | None:
+        index = self.filtered.mapToSource(self.view.currentIndex())
+        return index.row() if index.isValid() else None
+
+    def _set_filter(self, mode: int) -> None:
+        self.filtered.set_mode(mode)
+        self._ensure_focus()
+        self._refresh_editor()
+        self._refresh_status()
+
+    def _ensure_focus(self) -> None:
+        if (
+            not self.view.currentIndex().isValid()
+            and not self.model.selected
+            and self.filtered.rowCount()
+        ):
+            self.view.setCurrentIndex(self.filtered.index(0, FILE))
+
+    def _selection_changed(self) -> None:
+        selected = {
+            self.filtered.mapToSource(index).row()
+            for index in self.view.selectionModel().selectedRows()
+        }
+        update = selected ^ self.model.selected
+        self.model.selected = selected
+        if update:
+            self.model.dataChanged.emit(
+                self.model.index(min(update), CHECK),
+                self.model.index(max(update), CHECK),
+                [Qt.ItemDataRole.CheckStateRole],
+            )
+        self._refresh_status()
+        if self.batch:
+            self._refresh_editor()
+
+    def _toggle_batch(self) -> None:
+        self.batch = not self.batch
+        self._refresh_editor()
+        self._refresh_status()
+
+    def _refresh_editor(self, *_: QModelIndex) -> None:
+        index = self._focused()
+        row = self.model.rows[index] if index is not None else None
+        individual = row is not None and not self.batch
+        for widget in (self.preview, self.zoom, self.saved_label, self.saved_list):
+            widget.setVisible(individual)
+        self.edit_form.setVisible(self.batch or individual)
+        self.use_predictions.hide()
+        if not individual:
+            for widget in self.review_widgets:
+                widget.hide()
+        self.editor_title.setText("タグ編集")
+        self.editor_info.setText("")
+        if self.batch:
+            self.editor_title.setText(f"{len(self.model.selected)} 件を一括編集")
+            self.editor_info.setText("選択した画像に同じ操作を適用します。")
+        elif row is not None:
+            self._show_row(row)
+        self._refresh_edit_plan()
+
+    def _show_row(self, row: ImageRow) -> None:
+        self.editor_title.setText(row.name)
+        errors = "\n".join(
+            filter(None, (row.tag_error, row.review_error, row.file_error, row.save_error))
+        )
+        self.editor_info.setText("\n".join(filter(None, (row_status(row), errors))))
+        self.editor_info.setToolTip(str(row.job.target))
+        self._show_preview()
+        self.saved_list.clear()
+        self.saved_list.addItems(row.draft or ())
+        _size_tag_list(self.saved_list, 4)
+        self.saved_label.setText(f"保存するタグ  {len(row.draft or ())} 件")
+        differs = (
+            row.predictions is not None
+            and prediction_names(
+                row.predictions,
+                keep_underscores=row.keep_underscores,
+            )
+            != row.draft
+        )
+        self.use_predictions.setVisible(differs and not row.file_error)
+        self.use_predictions.setEnabled(not self.saving)
+        self.proposals.clear()
+        for tag, reason in row.pending_proposals():
+            item = QListWidgetItem(tag)
+            item.setData(Qt.ItemDataRole.UserRole, reason)
+            self.proposals.addItem(item)
+        for widget in self.review_widgets:
+            widget.setVisible(bool(self.proposals.count()))
+        if self.proposals.count():
+            _size_tag_list(self.proposals, 3)
+            self.proposals.setCurrentRow(0)
+
+    def _review_item_changed(self, current: QListWidgetItem | None, *_: object) -> None:
+        self.reason.setText(str(current.data(Qt.ItemDataRole.UserRole)) if current else "")
+        self.keep.setEnabled(current is not None and not self.saving)
+        self.remove.setEnabled(current is not None and not self.saving)
+
+    def _pick_tag(self, item: QListWidgetItem) -> None:
+        self.tag_input.setText(item.text())
+        if self.operation.currentIndex() == 0:
+            self.operation.setCurrentIndex(1)
+
+    def _rename_tag(self, item: QListWidgetItem) -> None:
+        self.operation.setCurrentIndex(2)
+        self.tag_input.setText(item.text())
+        self.replacement.setText(item.text())
+        self.replacement.setFocus()
+        self.replacement.selectAll()
+
+    def _targets(self) -> list[int]:
+        if self.batch:
+            return sorted(self.model.selected)
+        index = self._focused()
+        return [index] if index is not None else []
+
+    def _edit_plan(self, indexes: list[int]) -> dict[int, Tags]:
+        operation = EDIT_ACTIONS[self.operation.currentIndex()]
+        tag = validate_tag(self.tag_input.text())
+        replacement = validate_tag(self.replacement.text()) if operation == "rename" else ""
+        plan = {}
+        for index in indexes:
+            row = self.model.rows[index]
+            if row.draft is None or row.file_error:
+                continue
+            tags = edit_tags(row.draft, operation, tag, replacement)
+            if tags != row.draft:
+                plan[index] = tags
+        return plan
+
+    def _refresh_edit_plan(self) -> None:
+        rename = self.operation.currentIndex() == 2
+        self.replacement.setVisible(rename)
+        self.replacement_label.setVisible(rename)
+        indexes = self._targets()
+        unavailable = sum(
+            self.model.rows[i].draft is None or bool(self.model.rows[i].file_error) for i in indexes
+        )
+        try:
+            count = len(self._edit_plan(indexes))
+        except InputError:
+            count = 0
+        self.edit_form.setEnabled(not self.saving and unavailable < len(indexes))
+        self.apply_edit.setEnabled(count > 0 and not self.saving)
+        extra = f" · 編集待ち {unavailable} 件" if unavailable else ""
+        self.impact.setText(f"変更 {count} 件{extra}")
+
+    def _apply_edit(self) -> None:
+        if self.saving or not self.apply_edit.isEnabled():
+            return
+        self._commit_edits(self._edit_plan(self._targets()))
+
+    def _review_decision(self, *, keep: bool) -> None:
+        index, item = self._focused(), self.proposals.currentItem()
+        if self.saving or index is None or item is None:
+            return
+        row = self.model.rows[index]
+        if row.draft is None:
+            return
+        tag = item.text()
+        draft = row.draft if keep else edit_tags(row.draft, "remove", tag)
+        self._commit_edits({index: draft}, dismiss=normalize_tag_name(tag))
+
+    def _replace_with_predictions(self) -> None:
+        index = self._focused()
+        if self.saving or index is None:
+            return
+        row = self.model.rows[index]
+        if row.predictions is None or row.file_error:
+            return
+        answer = QMessageBox.question(
+            self,
+            "タグの置き換え",
+            "現在のタグを予測タグで置き換えますか?",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            tags = prediction_names(row.predictions, keep_underscores=row.keep_underscores)
+            self._commit_edits({index: tags})
+
+    def _commit_edits(self, plan: dict[int, Tags], *, dismiss: str = "") -> None:
+        if not plan:
+            return
+        previous = []
+        for index, tags in plan.items():
+            row = self.model.rows[index]
+            previous.append(Edit(index, row.draft, row.dismissed, row.request))
+            row.draft = tags
+            if dismiss:
+                row.dismissed = row.dismissed | {dismiss}
+        self.history.append(previous)
+        self.notice = ""
+        self._rows_changed(set(plan))
+
+    def _undo(self) -> None:
+        if self.saving or not self.history:
+            return
+        previous = self.history.pop()
+        for edit in previous:
+            row = self.model.rows[edit.index]
+            row.draft = edit.draft
+            if row.request == edit.request:
+                row.dismissed = edit.dismissed
+        self.notice = "編集を元に戻しました。"
+        self._rows_changed({edit.index for edit in previous})
+
+    def _save(self) -> None:
+        if self.saving or self.folder is None:
+            return
+        tasks = [
+            SaveTask(index, row.job.target, row.draft, row.saved_bytes)
+            for index, row in enumerate(self.model.rows)
+            if row.dirty and row.draft is not None
+        ]
+        if tasks:
+            self.notice = ""
+            self.saving = True
+            self.background.save(self.folder, tasks)
+            self._refresh_editor()
+            self._refresh_status()
+
+    def _save_done(self, result: SaveResult) -> set[int]:
+        failed = 0
+        for outcome in result.outcomes:
+            row = self.model.rows[outcome.task.index]
+            row.save_error = outcome.error
+            if outcome.data is not None:
+                row.saved_bytes = outcome.data
+                row.saved_tags = outcome.task.tags
+            else:
+                failed += 1
+        self.saving = False
+        self.notice = f"{len(result.outcomes) - failed} 件保存"
+        if failed:
+            self.notice += f" · {failed} 件失敗 (未保存)"
+        self._refresh_editor()
+        return {outcome.task.index for outcome in result.outcomes}
+
+    def _rows_changed(self, indexes: set[int]) -> None:
+        self.model.changed(indexes)
+        self._ensure_focus()
+        if self.batch or self._focused() in indexes:
+            self._refresh_editor()
+        self._refresh_status()
+
+    def _refresh_status(self) -> None:
+        rows = self.model.rows
+        selected = self.model.selected
+        visible = self.filtered.rowCount()
+        self.selection_count.setText(f"{visible} / {len(rows)} 件  ·  {len(selected)} 件選択")
+        tag_waiting = sum(row.tagger in PENDING for row in rows)
+        llm_waiting = sum(row.review in PENDING for row in rows)
+        if self.scanning:
+            self.progress.setText("画像を探しています…")
+        else:
+            self.progress.setText(
+                f"Tagger 残り {tag_waiting}  ·  LLM 残り {llm_waiting}"
+                if tag_waiting or llm_waiting
+                else ""
+            )
+        dirty = sum(row.dirty for row in rows)
+        text = "保存中…" if self.saving else f"未保存 {dirty} 件"
+        self.status.setText(f"{text}    {self.notice}" if self.notice else text)
+        self.batch_button.setText("個別編集" if self.batch else "一括編集")
+        self.batch_button.setEnabled((self.batch or bool(selected)) and not self.saving)
+        self.analyze_button.setEnabled(
+            not self.saving
+            and any(PENDING.isdisjoint((rows[i].tagger, rows[i].review)) for i in selected)
+        )
+        self.save_button.setEnabled(bool(dirty) and not self.saving)
+        self.undo_button.setEnabled(bool(self.history) and not self.saving)
+        self.open_button.setEnabled(not self.saving)
+        self.output_button.setEnabled(not self.saving)
+        self.recursive.setEnabled(not self.saving)

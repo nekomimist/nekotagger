@@ -66,6 +66,18 @@ def reviewable_tags(tagger: Tagger, metadata_path: Path | None) -> frozenset[str
     return frozenset(normalize_tag_name(name) for name in general) - PROTECTED_TAGS
 
 
+def reviewable_saved_tags(
+    tags: Collection[str], *, metadata_path: Path | None = None,
+) -> frozenset[str]:
+    """Find visually reviewable tags when the source tagger is unknown."""
+    names = {normalize_tag_name(tag) for tag in tags} - PROTECTED_TAGS
+    if not names:
+        return frozenset()
+    return lookup_category_exclusions(
+        sorted(names), {TagCategory.GENERAL}, metadata_path=metadata_path,
+    ).excluded_tags
+
+
 def _image_url(image: Image.Image) -> str:
     alpha = "A" in image.getbands() or "transparency" in image.info
     with image.convert("RGBA" if alpha else "RGB") as pixels, io.BytesIO() as buf:
@@ -267,22 +279,34 @@ class VisionReviewer:
             reasons[tag] = evidence.strip()
         return reasons
 
+    def propose_removals(
+        self,
+        image: Image.Image,
+        tags: Collection[str],
+    ) -> dict[str, str]:
+        """Return verified candidates and evidence, or raise if review fails."""
+        eligible = [tag for tag in tags if normalize_tag_name(tag) in self.eligible]
+        if not eligible:
+            return {}
+        image_url = _image_url(image)
+        reasons: dict[str, str] = {}
+        for offset in range(0, len(eligible), 50):
+            reasons.update(self._propose(image_url, eligible[offset : offset + 50]))
+        return reasons
+
     def apply(
         self,
         path: Path,
         image: Image.Image,
         predictions: list[TagPrediction],
     ) -> list[TagPrediction]:
-        tags = [p.name for p in predictions if normalize_tag_name(p.name) in self.eligible]
-        if not tags:
+        tags = [prediction.name for prediction in predictions]
+        count = sum(normalize_tag_name(tag) in self.eligible for tag in tags)
+        if not count:
             return predictions
-        print(f"Reviewing {path} ({len(tags)} tags, {self.model})...", file=sys.stderr, flush=True)
-        reasons: dict[str, str] = {}
+        print(f"Reviewing {path} ({count} tags, {self.model})...", file=sys.stderr, flush=True)
         try:
-            image_url = _image_url(image)
-            # Bound prompt size when the caller raises or disables --max-tags.
-            for i in range(0, len(tags), 50):
-                reasons.update(self._propose(image_url, tags[i : i + 50]))
+            reasons = self.propose_removals(image, tags)
         except (ReviewError, OSError, ValueError) as error:
             self.failures += 1
             print(f"{path}: review failed; keeping original tags: {error}", file=sys.stderr)
