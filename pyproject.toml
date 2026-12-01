@@ -9,12 +9,12 @@ description = "Extensible image tagger with OppaiOracle and Camie v2 support"
 readme = "README.md"
 license = "0BSD"
 license-files = ["LICENSE"]
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "huggingface-hub>=0.25,<2",
     "numpy>=1.26,<3",
     "onnxruntime-gpu[cuda,cudnn]==1.23.2",
-    "pillow>=10.3,<13",
+    "pillow>=13.0,<14",
     "pyarrow>=18,<24",
     "tqdm>=4.66,<5",
 ]
