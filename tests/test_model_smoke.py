@@ -20,6 +20,10 @@ def test_real_model_smoke(variant: str) -> None:
     assert len(predictions) == 1
     assert len(predictions[0]) == 3
     assert tagger.active_device.startswith(device.split(":", 1)[0])
+    if device.startswith("cuda"):
+        # ONNX Runtime can replace the session's providers during the first inference.
+        assert tagger._session is not None
+        assert "CUDAExecutionProvider" in tagger._session.get_providers()
 
 
 @pytest.mark.model

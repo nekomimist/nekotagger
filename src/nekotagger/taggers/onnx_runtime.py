@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import re
+import sys
 import warnings
+from functools import cache
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 import onnxruntime as ort
@@ -23,6 +27,21 @@ def _parse_device(device: str) -> tuple[bool, bool, int]:
         index = int(match.group("index") or 0)
         return True, True, index
     raise InputError("device must be auto, cpu, cuda, or cuda:N")
+
+
+@cache
+def _preload_cudnn_tensor_ir() -> ctypes.CDLL | None:
+    """ORT 1.23.2 omits cuDNN's Tensor IR engine from its Windows preload list."""
+    if sys.platform != "win32":
+        return None
+    try:
+        cudnn = distribution("nvidia-cudnn-cu12")
+    except PackageNotFoundError:
+        return None
+    dll_path = str(cudnn.locate_file("nvidia/cudnn/bin/cudnn_engines_tensor_ir64_9.dll"))
+    if Path(dll_path).is_file():
+        return ctypes.WinDLL(dll_path)
+    return None
 
 
 def _initialize_session(
@@ -58,6 +77,7 @@ def create_session(
     if wants_cuda and hasattr(ort, "preload_dlls"):
         try:
             ort.preload_dlls(directory="")
+            _preload_cudnn_tensor_ir()
         except Exception as error:
             if strict:
                 raise ModelError(f"failed to preload CUDA/cuDNN libraries: {error}") from error
