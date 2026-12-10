@@ -165,6 +165,16 @@ class VisionReviewer:
         key: str,
         items: dict[str, object],
     ) -> list[object]:
+        answer = self.request_object(image_url, prompt, key, _array_schema(key, items))
+        if set(answer) != {key} or not isinstance(values := answer[key], list):
+            raise ReviewError(f"expected a JSON object containing an array of {key}")
+        return values
+
+    def request_object(
+        self, image_url: str, prompt: str, name: str, schema: dict[str, object],
+        *, options: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        text_message = {"type": "text", "text": prompt}
         payload: dict[str, object] = {
             "model": self.model,
             "temperature": 0,
@@ -174,15 +184,16 @@ class VisionReviewer:
                     "role": "user",
                     "content": [
                         {"type": "image_url", "image_url": {"url": image_url}},
-                        {"type": "text", "text": prompt},
+                        text_message,
                     ],
                 }
             ],
         }
         payload["response_format"] = {
             "type": "json_schema",
-            "json_schema": {"name": key, "strict": True, "schema": _array_schema(key, items)},
+            "json_schema": {"name": name, "strict": True, "schema": schema},
         }
+        payload.update(options or {})
         for option in self.unsupported_options:
             del payload[option]
         headers = {"Content-Type": "application/json"}
@@ -191,6 +202,8 @@ class VisionReviewer:
         connection = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
         try:
             while True:
+                if "response_format" not in payload:
+                    text_message["text"] = prompt + "\nRequired JSON schema: " + json.dumps(schema)
                 conn = connection(self.host, self.port, timeout=240)
                 try:
                     conn.request("POST", self.path, json.dumps(payload).encode(), headers)
@@ -221,12 +234,9 @@ class VisionReviewer:
             if choice["finish_reason"] != "stop":
                 raise ReviewError("review endpoint returned an incomplete response")
             answer = json.loads(choice["message"]["content"])
-            if not isinstance(answer, dict) or set(answer) != {key}:
-                raise ReviewError(f"expected a JSON object containing only {key!r}")
-            values = answer[key]
-            if not isinstance(values, list):
-                raise ReviewError(f"expected an array of {key}")
-            return values
+            if not isinstance(answer, dict):
+                raise ReviewError("expected a JSON object")
+            return answer
         except (
             OSError,
             http.client.HTTPException,

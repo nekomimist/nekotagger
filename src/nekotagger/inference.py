@@ -26,12 +26,12 @@ def predict_batch(
     tagger: Tagger,
     images: Sequence[Image.Image],
     *,
-    threshold: float,
+    threshold: float | None,
     prediction_filter: PredictionFilter,
 ) -> list[list[TagPrediction]]:
     raw_predictions = tagger.predict_batch(
         images,
-        threshold=threshold,
+        threshold=tagger.default_threshold if threshold is None else threshold,
         max_tags=None if prediction_filter.has_exclusions else prediction_filter.max_tags,
     )
     return [prediction_filter.apply(predictions) for predictions in raw_predictions]

@@ -8,7 +8,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--run-model",
         action="store_true",
         default=False,
-        help="run tests that download the real OppaiOracle model",
+        help="run tests that download real tagger models",
     )
 
 

@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import onnxruntime as ort
-from huggingface_hub import hf_hub_download
-from huggingface_hub.errors import LocalEntryNotFoundError
 from PIL import Image
 
 from nekotagger.errors import ModelError
+from nekotagger.taggers.assets import model_file, read_json
 from nekotagger.taggers.onnx_runtime import create_session
 from nekotagger.types import TagPrediction
 
@@ -41,51 +38,15 @@ class CamieMetadata:
     category_names: frozenset[str]
 
 
-def _download_file(filename: str) -> Path:
-    try:
-        return Path(
-            hf_hub_download(
-                repo_id=MODEL_REPO,
-                filename=filename,
-                revision=MODEL_REVISION,
-                local_files_only=True,
-            )
-        )
-    except LocalEntryNotFoundError:
-        try:
-            return Path(
-                hf_hub_download(
-                    repo_id=MODEL_REPO,
-                    filename=filename,
-                    revision=MODEL_REVISION,
-                )
-            )
-        except Exception as error:
-            raise ModelError(f"failed to download {filename}: {error}") from error
-    except Exception as error:
-        raise ModelError(f"failed to access cached {filename}: {error}") from error
-
-
 def _download_assets() -> ModelAssets:
     return ModelAssets(
-        model=_download_file(MODEL_FILENAME),
-        metadata=_download_file(METADATA_FILENAME),
+        model=model_file(MODEL_REPO, MODEL_REVISION, MODEL_FILENAME),
+        metadata=model_file(MODEL_REPO, MODEL_REVISION, METADATA_FILENAME),
     )
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        with path.open(encoding="utf-8") as handle:
-            value = json.load(handle)
-    except (OSError, json.JSONDecodeError) as error:
-        raise ModelError(f"failed to read model metadata {path}: {error}") from error
-    if not isinstance(value, dict):
-        raise ModelError(f"model metadata must contain a JSON object: {path}")
-    return value
-
-
 def _load_metadata(path: Path) -> CamieMetadata:
-    data = _read_json(path)
+    data = read_json(path)
     try:
         model_info = data["model_info"]
         input_spec = data["input_spec"]
@@ -282,13 +243,15 @@ class CamieV2Tagger:
         self,
         images: Sequence[Image.Image],
         *,
-        threshold: float,
+        threshold: float | None,
         max_tags: int | None,
     ) -> list[list[TagPrediction]]:
         if self._session is None:
             self.load()
         assert self._session is not None
         assert self._metadata is not None
+        if threshold is None:
+            threshold = self.default_threshold
 
         pixels = np.stack(
             [

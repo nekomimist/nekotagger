@@ -39,7 +39,7 @@ def row_status(row: ImageRow) -> str:
     if row.tagger == "failed":
         return "Tagger エラー"
     if row.review == "failed":
-        return "LLM エラー"
+        return "LLM確認未完了" if row.consensus_plan is not None else "LLM エラー"
     if row.tagger in {"queued", "running"}:
         return "Tagger 待ち / 処理中"
     if row.review in {"queued", "running"}:
@@ -103,6 +103,14 @@ class ImageTableModel(QAbstractTableModel):
                     )
                 )
         if column == TAGS:
+            if row.consensus is not None:
+                accepted = row.consensus.names(keep_underscores=True)
+                if role == CHIPS_ROLE:
+                    return accepted
+                if role in {Qt.ItemDataRole.AccessibleTextRole, Qt.ItemDataRole.ToolTipRole}:
+                    return ", ".join(accepted)
+                if role == Qt.ItemDataRole.DisplayRole:
+                    return "" if accepted else "採用タグなし"
             tags = [prediction.name for prediction in row.predictions or ()]
             if role == CHIPS_ROLE:
                 return tags
@@ -123,6 +131,8 @@ class ImageTableModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.AccessibleTextRole and proposals:
                 return ", ".join(tag for tag, _ in proposals)
             if role == Qt.ItemDataRole.DisplayRole:
+                if row.consensus is not None and not proposals and row.review == "done":
+                    return "—"
                 if row.review == "done":
                     return "" if proposals else "未確認の候補なし"
                 if row.review == "running":

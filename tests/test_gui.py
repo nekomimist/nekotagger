@@ -165,9 +165,16 @@ def test_desktop_edit_while_review_runs_and_partial_save(
         app.processEvents()
 
 
+@pytest.mark.parametrize(
+    ("model_label", "tagger", "variant"),
+    [("OppaiOracle V1", "oppai-oracle", "v1"), ("PixAI Tagger v1.0", "pixai-v1", None)],
+)
 def test_inference_settings_are_saved_when_dialog_is_confirmed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    model_label: str,
+    tagger: str,
+    variant: str | None,
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setenv("NEKOTAGGER_REVIEW_API_KEY", "test-only-key")
@@ -186,7 +193,7 @@ def test_inference_settings_are_saved_when_dialog_is_confirmed(
     class EditedDialog(SettingsDialog):
         def exec(self) -> int:
             if confirm:
-                self.model.setCurrentIndex(1)
+                self.model.setCurrentText(model_label)
                 self.device.setCurrentText("cuda:2")
                 self.threshold.setText("0.61")
                 self.maximum.setValue(0)
@@ -206,7 +213,8 @@ def test_inference_settings_are_saved_when_dialog_is_confirmed(
         assert window.settings == AnalysisSettings()
         window._configure()
         expected = AnalysisSettings(
-            variant="v1",
+            tagger=tagger,
+            variant=variant,
             device="cuda:2",
             threshold=0.61,
             max_tags=0,
@@ -312,9 +320,9 @@ def test_analyze_reviews_current_tags_without_loading_tagger(
         window.tag_input.setText("cloud")
         window.apply_edit.click()
         draft = row.draft
-        window.analyze_button.click()
+        window.review_action.trigger()
         wait_for(lambda: row.review == "failed")
-        window.analyze_button.click()
+        window.review_action.trigger()
         wait_for(lambda: row.review == "done")
 
         assert not tagger_calls
@@ -324,7 +332,7 @@ def test_analyze_reviews_current_tags_without_loading_tagger(
         assert len(prompts) == 2 and prompts[0] == prompts[1]
         assert prompts[0].endswith("1 water\n2 blue_eyes\n3 cloud")
 
-        window.retag_action.trigger()
+        window.analyze_button.click()
         wait_for(lambda: row.tagger == "failed")
         assert len(tagger_calls) == 1
     finally:

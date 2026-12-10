@@ -144,6 +144,7 @@ def test_unsupported_options_are_omitted_for_the_remaining_images(
     assert len(requests) == 4
     assert "response_format" in requests[1] and "reasoning_effort" not in requests[1]
     assert requests[2] == requests[3] and "response_format" not in requests[2]
+    assert "Required JSON schema" in requests[2]["messages"][0]["content"][1]["text"]
 
 
 def test_failure_in_later_chunk_keeps_the_entire_image(monkeypatch: pytest.MonkeyPatch) -> None:

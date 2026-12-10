@@ -12,6 +12,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from nekotagger import __version__
+from nekotagger.consensus import MODELS, ConsensusEngine, ReviewPlan, TaggingMode, finish
 from nekotagger.errors import InputError, ModelError, NekoTaggerError
 from nekotagger.images import discover_images, load_image
 from nekotagger.inference import default_batch_size, predict_batch, prediction_names
@@ -21,6 +22,7 @@ from nekotagger.output import (
     plan_output_jobs,
     write_text_atomic,
 )
+from nekotagger.ratings import RATING_ALIASES
 from nekotagger.tag_filters import (
     NAMED_CATEGORIES,
     PredictionFilter,
@@ -36,7 +38,7 @@ from nekotagger.types import (
     TagPrediction,
     VocabularyProvider,
 )
-from nekotagger.vision_review import VisionReviewer, reviewable_tags
+from nekotagger.vision_review import ReviewError, VisionReviewer, reviewable_tags
 
 T = TypeVar("T")
 
@@ -81,11 +83,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="only process images whose output .txt file is missing",
     )
+    parser.add_argument("--mode", choices=list(TaggingMode), default=TaggingMode.SINGLE,
+                        help="single tagger, majority vote, or consensus with vision review")
     parser.add_argument(
         "--tagger",
         choices=tagger_names(),
-        default="oppai-oracle",
-        help="tagger adapter (default: %(default)s)",
+        help="single mode adapter (default: oppai-oracle)",
     )
     parser.add_argument(
         "--variant",
@@ -106,7 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-tags",
         type=int,
-        help="maximum tags per image; 0 means unlimited (default: 50)",
+        help="maximum final tags; 0 is unlimited (default: single 50, integrated unlimited)",
     )
     parser.add_argument(
         "--batch-size",
@@ -126,13 +129,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="CATEGORY",
         help=(
             "exclude a tag category; repeat for multiple categories "
-            "(general, artist, copyright, character, meta, rating, year)"
+            f"({', '.join(category.value for category in TagCategory)})"
         ),
     )
     parser.add_argument(
         "--exclude-named",
         action="store_true",
-        help="exclude artist, copyright, and character tags",
+        help="exclude artist (PixAI: style), copyright, and character tags",
     )
     parser.add_argument(
         "--exclude-tag",
@@ -159,7 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument(
         "--review-url",
         metavar="BASE_URL",
-        help="enable two-pass tag review using this OpenAI-compatible vision API base URL",
+        help="OpenAI-compatible vision API base URL for consensus or single-tagger deletion review",
     )
     review.add_argument("--review-model", metavar="MODEL", help="vision model ID for --review-url")
     parser.add_argument(
@@ -171,6 +174,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_options(args: argparse.Namespace) -> None:
+    if args.mode != TaggingMode.SINGLE and any(
+        x is not None for x in (args.tagger, args.variant, args.threshold)
+    ):
+        raise InputError("--tagger, --variant and --threshold apply only to --mode single")
+    if args.mode == TaggingMode.CONSENSUS and not (args.review_url and args.review_model):
+        raise InputError("--mode consensus requires --review-url and --review-model")
+    if args.mode == TaggingMode.MAJORITY and (args.review_url or args.review_model):
+        raise InputError("--mode majority does not use a review endpoint; use --mode consensus")
     if args.threshold is not None and not 0.0 <= args.threshold <= 1.0:
         raise InputError("--threshold must be between 0 and 1")
     if args.max_tags is not None and args.max_tags < 0:
@@ -224,8 +235,26 @@ def _build_prediction_filter(
         TagCategory(category_name)
         for category_name in args.exclude_category
     }
+    native = tagger if isinstance(tagger, CategoryProvider) and args.tag_metadata is None else None
+    excluded_ratings = {RATING_ALIASES[t] for t in excluded_tags if t in RATING_ALIASES}
+    if TagCategory.RATING in categories:
+        excluded_tags.update(RATING_ALIASES)
+        # OppaiOracle's external dictionary omits its four native rating labels.
+        if tagger.name in MODELS and native is None and args.tag_metadata is None:
+            categories.remove(TagCategory.RATING)
+    else:
+        excluded_tags.update(
+            t for t, rating in RATING_ALIASES.items() if rating in excluded_ratings
+        )
     if args.exclude_named:
-        categories.update(NAMED_CATEGORIES)
+        if native is None:
+            categories.update(NAMED_CATEGORIES)
+        else:
+            categories.update(
+                category
+                for category in NAMED_CATEGORIES | {TagCategory.STYLE}
+                if category.value in native.category_names
+            )
     if categories:
         if vocabulary is None:
             raise InputError(
@@ -235,17 +264,19 @@ def _build_prediction_filter(
         category_text = ", ".join(
             category.value for category in sorted(categories, key=lambda item: item.value)
         )
-        if isinstance(tagger, CategoryProvider) and args.tag_metadata is None:
+        if native is not None:
             requested = {category.value for category in categories}
-            unsupported = requested - set(tagger.category_names)
+            unsupported = requested - set(native.category_names)
             if unsupported:
                 unsupported_text = ", ".join(sorted(unsupported))
-                raise InputError(
-                    f"tagger {args.tagger} does not support category: {unsupported_text}"
-                )
+                if args.mode == TaggingMode.SINGLE:
+                    raise InputError(
+                        f"tagger {tagger.name} does not support category: {unsupported_text}"
+                    )
+                requested -= unsupported
             native_tags = {
                 normalize_tag_name(tag)
-                for tag in tagger.tags_in_categories(requested)
+                for tag in native.tags_in_categories(requested)
             }
             excluded_tags.update(native_tags)
             print(
@@ -284,16 +315,13 @@ def _build_prediction_filter(
 
 def _load_tagger(
     args: argparse.Namespace,
-) -> tuple[Tagger, float, PredictionFilter, int]:
+) -> tuple[Tagger, PredictionFilter, int]:
     tagger = create_tagger(
-        args.tagger,
+        args.tagger or "oppai-oracle",
         variant=args.variant,
         device=args.device,
     )
     tagger.load()
-    threshold = (
-        tagger.default_threshold if args.threshold is None else float(args.threshold)
-    )
     configured_max = (
         tagger.default_max_tags if args.max_tags is None else int(args.max_tags)
     )
@@ -306,7 +334,7 @@ def _load_tagger(
         file=sys.stderr,
     )
     prediction_filter = _build_prediction_filter(args, tagger, max_tags)
-    return tagger, threshold, prediction_filter, int(batch_size)
+    return tagger, prediction_filter, int(batch_size)
 
 
 def _build_reviewer(args: argparse.Namespace, tagger: Tagger) -> VisionReviewer | None:
@@ -314,6 +342,43 @@ def _build_reviewer(args: argparse.Namespace, tagger: Tagger) -> VisionReviewer 
         return None
     eligible = reviewable_tags(tagger, args.tag_metadata)
     return VisionReviewer(args.review_url, args.review_model, eligible)
+
+
+class _Pipeline:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.engine: ConsensusEngine | None = None
+        self.tagger: Tagger | None = None
+        self.reviewer: VisionReviewer | None = None
+        if args.mode == TaggingMode.SINGLE:
+            self.tagger, self.filter, self.batch_size = _load_tagger(args)
+            self.reviewer = _build_reviewer(args, self.tagger)
+        else:
+            vision = args.mode == TaggingMode.CONSENSUS
+            if vision:
+                self.reviewer = VisionReviewer(args.review_url, args.review_model, ())
+            self.engine = ConsensusEngine(args.device, vision=vision, metadata=args.tag_metadata)
+            excluded = frozenset().union(*(
+                _build_prediction_filter(args, model, None).excluded_tags
+                for model in self.engine.models
+            ))
+            self.filter = PredictionFilter(excluded, args.max_tags)
+            self.batch_size = args.batch_size or 1
+
+    def prepare(self, images: Sequence[Image.Image]) -> Sequence[ReviewPlan | list[TagPrediction]]:
+        if self.engine is not None:
+            return self.engine.prepare(images, self.filter.excluded_tags)
+        assert self.tagger is not None
+        return predict_batch(self.tagger, images, threshold=self.args.threshold,
+                             prediction_filter=self.filter)
+
+    def text(self, path: Path, image: Image.Image, row: ReviewPlan | list[TagPrediction]) -> str:
+        if isinstance(row, ReviewPlan):
+            result = finish(row, image, self.reviewer, self.filter.max_tags)
+            return ", ".join(result.names(self.args.keep_underscores))
+        if self.reviewer:
+            row = self.reviewer.apply(path, image, row)
+        return _format_predictions(row, keep_underscores=self.args.keep_underscores)
 
 
 def _run_single_file(path: Path, args: argparse.Namespace) -> int:
@@ -334,28 +399,15 @@ def _run_single_file(path: Path, args: argparse.Namespace) -> int:
     except Exception as error:
         raise InputError(f"failed to open image {path}: {error}") from error
     try:
-        tagger, threshold, prediction_filter, _ = _load_tagger(args)
-        reviewer = _build_reviewer(args, tagger)
-        predictions = predict_batch(
-            tagger,
-            [image],
-            threshold=threshold,
-            prediction_filter=prediction_filter,
-        )
+        pipeline = _Pipeline(args)
+        predictions = pipeline.prepare([image])
         if len(predictions) != 1:
             raise ModelError(f"tagger returned {len(predictions)} results for one image")
-        result = predictions[0]
-        if reviewer is not None:
-            result = reviewer.apply(path, image, result)
+        output = pipeline.text(path, image, predictions[0])
     finally:
         image.close()
-    print(
-        _format_predictions(
-            result,
-            keep_underscores=args.keep_underscores,
-        )
-    )
-    return 1 if reviewer is not None and reviewer.failures else 0
+    print(output)
+    return 1 if pipeline.reviewer and pipeline.reviewer.failures else 0
 
 
 def _iter_batches(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
@@ -388,8 +440,9 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
         print(f"Skipped all {skipped} image(s); output files already exist.", file=sys.stderr)
         return 0
 
-    tagger, threshold, prediction_filter, batch_size = _load_tagger(args)
-    reviewer = _build_reviewer(args, tagger)
+    pipeline = _Pipeline(args)
+    batch_size = pipeline.batch_size
+    reviewer = pipeline.reviewer
     failures: list[tuple[Path, str]] = []
     written = 0
     batches = _iter_batches(jobs, batch_size)
@@ -414,28 +467,20 @@ def _run_directory(root: Path, args: argparse.Namespace) -> int:
         if not loaded:
             continue
         try:
-            predictions = predict_batch(
-                tagger,
-                [image for _, image in loaded],
-                threshold=threshold,
-                prediction_filter=prediction_filter,
-            )
+            predictions = pipeline.prepare([image for _, image in loaded])
             if len(predictions) != len(loaded):
                 raise ModelError(
                     f"tagger returned {len(predictions)} results for {len(loaded)} images"
                 )
             for (job, image), image_predictions in zip(loaded, predictions, strict=True):
-                if reviewer is not None:
-                    image_predictions = reviewer.apply(job.source, image, image_predictions)
-                text = _format_predictions(
-                    image_predictions,
-                    keep_underscores=args.keep_underscores,
-                )
                 try:
+                    text = pipeline.text(job.source, image, image_predictions)
                     if write_text_atomic(job.target, f"{text}\n", skip_existing=job.skip_existing):
                         written += 1
                     else:
                         skipped += 1
+                except ReviewError as error:
+                    failures.append((job.source, f"LLM review incomplete: {error}"))
                 except OSError as error:
                     failures.append((job.source, f"write to {job.target} failed: {error}"))
         finally:

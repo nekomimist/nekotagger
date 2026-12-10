@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Empty
 from threading import Event
@@ -34,13 +34,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nekotagger.consensus import TaggingMode
 from nekotagger.errors import InputError
+from nekotagger.gui_consensus import ConsensusEditor, RatingEditor
 from nekotagger.gui_settings import SettingsDialog, save_inference_settings
 from nekotagger.gui_state import (
     EditOperation,
     ImageRow,
     Tags,
     edit_tags,
+    replace_rating,
     validate_tag,
 )
 from nekotagger.gui_table import (
@@ -58,6 +61,7 @@ from nekotagger.gui_table import (
 from nekotagger.gui_workers import (
     AnalysisSettings,
     Background,
+    ConsensusUpdate,
     Folder,
     FullImageResult,
     ImageTask,
@@ -177,12 +181,14 @@ class MainWindow(QMainWindow):
         self.batch_button.clicked.connect(self._toggle_batch)
         action_bar.addWidget(self.batch_button)
         self.analyze_button = QToolButton()
-        self.analyze_button.setText("選択画像を解析")
+        self.analyze_button.setText("選択画像をタグ付け")
         self.analyze_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.analyze_button.setToolTip("LLM 設定済みのとき、タグがある画像はレビューだけ行います。")
+        self.analyze_button.setToolTip("選択した方式でタグを予測します。")
         self.analyze_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         analysis_menu = QMenu(self.analyze_button)
-        self.retag_action = analysis_menu.addAction("Tagger から再解析", self._retag_selected)
+        self.review_action = analysis_menu.addAction(
+            "現在のタグをLLMでレビュー", self._review_selected,
+        )
         self.analyze_button.setMenu(analysis_menu)
         self.analyze_button.clicked.connect(self._analyze_selected)
         action_bar.addWidget(self.analyze_button)
@@ -244,7 +250,18 @@ class MainWindow(QMainWindow):
         self.saved_list.itemClicked.connect(self._pick_tag)
         self.saved_list.itemDoubleClicked.connect(self._rename_tag)
         editor_layout.addWidget(self.saved_list, 2)
-        self.use_predictions = QPushButton("予測タグで置き換える…")
+        self.rating_editor = RatingEditor()
+        self.rating_editor.changed.connect(self._set_rating)
+        editor_layout.addWidget(self.rating_editor)
+        self.consensus_editor = ConsensusEditor()
+        self.consensus_editor.edit.connect(self._edit_consensus_tag)
+        self.saved_list.currentItemChanged.connect(self.consensus_editor.select_saved)
+        self.saved_list.itemClicked.connect(self.consensus_editor.select_saved)
+        editor_layout.addWidget(self.consensus_editor)
+        self.retry_review = QPushButton("LLM確認だけ再試行")
+        self.retry_review.clicked.connect(self._retry_consensus)
+        editor_layout.addWidget(self.retry_review)
+        self.use_predictions = QPushButton("予測を反映…")
         self.use_predictions.clicked.connect(self._replace_with_predictions)
         editor_layout.addWidget(self.use_predictions)
 
@@ -339,6 +356,7 @@ class MainWindow(QMainWindow):
                     self.notice = "推論設定を保存しました。次に開始する解析から適用します。"
                 else:
                     self.notice = "設定の保存に失敗しました。今回の起動中は変更を適用します。"
+            self._refresh_editor()
             self._refresh_status()
 
     def _choose_folder(self) -> None:
@@ -433,14 +451,17 @@ class MainWindow(QMainWindow):
         changed = set()
         for index in indexes:
             row = self.model.rows[index]
-            if row.tagger in PENDING or row.review in PENDING:
+            if (row.tagger in PENDING or row.review in PENDING or row.file_error
+                    or (review_existing and (not self.settings.review_url or not row.draft))):
                 continue
             row.request += 1
             row.review_error = ""
             row.proposals.clear()
             row.dismissed = frozenset()
+            row.consensus_plan = None
+            row.review_jpeg = None
             task = ImageTask(index, row.request, row.job.source)
-            if review_existing and self.settings.review_url and row.draft:
+            if review_existing and row.draft:
                 row.review = "queued"
                 review_tasks.append((task, row.draft))
             else:
@@ -448,6 +469,7 @@ class MainWindow(QMainWindow):
                 row.review = "idle"
                 row.tag_error = ""
                 row.predictions = None
+                row.consensus = None
                 tag_tasks.append(task)
             changed.add(index)
         if tag_tasks:
@@ -459,10 +481,29 @@ class MainWindow(QMainWindow):
             self._rows_changed(changed)
 
     def _analyze_selected(self) -> None:
+        self._request_analysis(sorted(self.model.selected))
+
+    def _review_selected(self) -> None:
         self._request_analysis(sorted(self.model.selected), review_existing=True)
 
-    def _retag_selected(self) -> None:
-        self._request_analysis(sorted(self.model.selected))
+    def _retry_consensus(self) -> None:
+        index = self._focused()
+        if index is None or not self.folder or self.saving:
+            return
+        row = self.model.rows[index]
+        if (row.consensus_plan is None or row.review_jpeg is None or row.review != "failed"
+                or not self.settings.review_url):
+            return
+        row.request += 1
+        row.review = "queued"
+        row.review_error = ""
+        settings = replace(self.settings, max_tags=row.consensus_max,
+                           keep_underscores=row.keep_underscores)
+        self.background.review_consensus(
+            self.folder, ImageTask(index, row.request, row.job.source),
+            row.consensus_plan, settings, row.review_jpeg,
+        )
+        self._rows_changed({index})
 
     def _poll(self) -> None:
         changed: set[int] = set()
@@ -483,13 +524,15 @@ class MainWindow(QMainWindow):
                 self._full_image_done(result)
             elif isinstance(result, SaveResult):
                 changed.update(self._save_done(result))
-            elif isinstance(result, TagResult | ReviewResult):
+            elif isinstance(result, TagResult | ReviewResult | ConsensusUpdate):
                 index = result.task.index
                 row = self.model.rows[index]
                 if result.task.request != row.request:
                     continue
                 if isinstance(result, TagResult):
                     self._tag_done(row, result)
+                elif isinstance(result, ConsensusUpdate):
+                    self._consensus_done(row, result)
                 else:
                     self._review_done(row, result)
                 changed.add(index)
@@ -518,6 +561,23 @@ class MainWindow(QMainWindow):
                 if row.draft is None and not row.file_error
             ]
         )
+
+    @staticmethod
+    def _consensus_done(row: ImageRow, update: ConsensusUpdate) -> None:
+        row.tagger = "done"
+        row.keep_underscores = update.settings.keep_underscores
+        row.consensus_max = update.settings.max_tags
+        row.review_error = update.error
+        row.review_jpeg = update.jpeg
+        if update.result is None:
+            row.consensus_plan = update.plan
+            row.review = "failed" if update.error else "running"
+            return
+        row.consensus_plan = None
+        row.consensus = update.result
+        row.review = "done" if update.plan.routed else "idle"
+        if row.draft is None:
+            row.draft = update.result.names(row.keep_underscores)
 
     @staticmethod
     def _tag_done(row: ImageRow, result: TagResult) -> None:
@@ -672,6 +732,11 @@ class MainWindow(QMainWindow):
             widget.setVisible(individual)
         self.edit_form.setVisible(self.batch or individual)
         self.use_predictions.hide()
+        self.retry_review.hide()
+        self.rating_editor.show_row(
+            row if individual and row and self._uses_integrated_ratings(row) else None, self.saving,
+        )
+        self.consensus_editor.show_row(row if individual else None, self.saving)
         if not individual:
             for widget in self.review_widgets:
                 widget.hide()
@@ -692,20 +757,29 @@ class MainWindow(QMainWindow):
         self.editor_info.setText("\n".join(filter(None, (row_status(row), errors))))
         self.editor_info.setToolTip(str(row.job.target))
         self._show_preview()
+        previous = self.saved_list.currentItem()
+        selected_tag = previous.text() if previous else ""
         self.saved_list.clear()
         self.saved_list.addItems(row.draft or ())
+        matches = self.saved_list.findItems(selected_tag, Qt.MatchFlag.MatchExactly)
+        if matches:
+            self.saved_list.setCurrentItem(matches[0])
         _size_tag_list(self.saved_list, 4)
         self.saved_label.setText(f"保存するタグ  {len(row.draft or ())} 件")
-        differs = (
-            row.predictions is not None
-            and prediction_names(
-                row.predictions,
-                keep_underscores=row.keep_underscores,
+        predictions = row.predicted_names()
+        differs = predictions is not None and predictions != row.draft
+        if differs and predictions is not None:
+            before = {normalize_tag_name(t) for t in row.draft or ()}
+            after = {normalize_tag_name(t) for t in predictions}
+            changes = (
+                f"追加 {len(after - before)}・外れる {len(before - after)}"
+                if before != after else "並び順・表記のみ"
             )
-            != row.draft
-        )
+            self.use_predictions.setText(f"予測を反映…　{changes}")
         self.use_predictions.setVisible(differs and not row.file_error)
         self.use_predictions.setEnabled(not self.saving)
+        self.retry_review.setVisible(row.consensus_plan is not None and row.review == "failed")
+        self.retry_review.setEnabled(not self.saving and bool(self.settings.review_url))
         self.proposals.clear()
         for tag, reason in row.pending_proposals():
             item = QListWidgetItem(tag)
@@ -749,7 +823,8 @@ class MainWindow(QMainWindow):
             row = self.model.rows[index]
             if row.draft is None or row.file_error:
                 continue
-            tags = edit_tags(row.draft, operation, tag, replacement)
+            tags = edit_tags(row.draft, operation, tag, replacement,
+                             integrated=self._uses_integrated_ratings(row))
             if tags != row.draft:
                 plan[index] = tags
         return plan
@@ -792,16 +867,50 @@ class MainWindow(QMainWindow):
         if self.saving or index is None:
             return
         row = self.model.rows[index]
-        if row.predictions is None or row.file_error:
+        tags = row.predicted_names()
+        if tags is None or row.file_error:
             return
-        answer = QMessageBox.question(
-            self,
-            "タグの置き換え",
-            "現在のタグを予測タグで置き換えますか?",
-        )
-        if answer == QMessageBox.StandardButton.Yes:
-            tags = prediction_names(row.predictions, keep_underscores=row.keep_underscores)
+        before = {normalize_tag_name(t) for t in row.draft or ()}
+        after = {normalize_tag_name(t) for t in tags}
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("予測を反映")
+        if before == after:
+            dialog.setText("タグの並び順・表記を予測に合わせますか?")
+        else:
+            dialog.setText(
+                f"追加 {len(after - before)} 件・外れる {len(before - after)} 件を反映しますか?"
+            )
+            dialog.setDetailedText(
+                "追加\n" + ", ".join(sorted(after - before))
+                + "\n\n外れるタグ\n" + ", ".join(sorted(before - after))
+            )
+        dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        dialog.setDefaultButton(QMessageBox.StandardButton.No)
+        if dialog.exec() == QMessageBox.StandardButton.Yes:
             self._commit_edits({index: tags})
+
+    def _uses_integrated_ratings(self, row: ImageRow) -> bool:
+        return row.consensus is not None or self.settings.mode != TaggingMode.SINGLE
+
+    def _set_rating(self, rating: str) -> None:
+        index = self._focused()
+        if index is None or self.saving:
+            return
+        row = self.model.rows[index]
+        if row.draft is not None and not row.file_error and self._uses_integrated_ratings(row):
+            tags = replace_rating(row.draft, rating or None)
+            if tags != row.draft:
+                self._commit_edits({index: tags})
+
+    def _edit_consensus_tag(self, tag: str, add: bool) -> None:
+        index = self._focused()
+        if index is None or self.saving:
+            return
+        row = self.model.rows[index]
+        if row.draft is not None and row.consensus and not row.file_error:
+            updated = edit_tags(row.draft, "add" if add else "remove", tag, integrated=True)
+            if updated != row.draft:
+                self._commit_edits({index: updated})
 
     def _commit_edits(self, plan: dict[int, Tags], *, dismiss: str = "") -> None:
         if not plan:
@@ -893,6 +1002,9 @@ class MainWindow(QMainWindow):
             and any(PENDING.isdisjoint((rows[i].tagger, rows[i].review)) for i in selected)
         )
         self.save_button.setEnabled(bool(dirty) and not self.saving)
+        self.review_action.setEnabled(bool(self.settings.review_url) and any(
+            rows[i].draft and PENDING.isdisjoint((rows[i].tagger, rows[i].review)) for i in selected
+        ))
         self.undo_button.setEnabled(bool(self.history) and not self.saving)
         self.open_button.setEnabled(not self.saving)
         self.output_button.setEnabled(not self.saving)

@@ -307,13 +307,15 @@ class OppaiOracleTagger:
         self,
         images: Sequence[Image.Image],
         *,
-        threshold: float,
+        threshold: float | None,
         max_tags: int | None,
     ) -> list[list[TagPrediction]]:
         if self._session is None:
             self.load()
         assert self._session is not None
         assert self._preprocess is not None
+        if threshold is None:
+            threshold = self.default_threshold
 
         processed = [preprocess_image(image, self._preprocess) for image in images]
         pixels = np.stack([item[0] for item in processed], axis=0)

@@ -13,6 +13,15 @@ from threading import Event, Thread
 
 from PIL import Image
 
+from nekotagger.consensus import (
+    ConsensusEngine,
+    ConsensusResult,
+    ReviewPlan,
+    TaggingMode,
+    finish,
+    resolve,
+    review_jpeg,
+)
 from nekotagger.errors import ModelError
 from nekotagger.gui_state import ImageRow, Tags, read_row, save_tags
 from nekotagger.images import discover_images, load_image
@@ -34,6 +43,7 @@ class AnalysisSettings:
     keep_underscores: bool = False
     review_url: str = ""
     review_model: str = ""
+    mode: TaggingMode = TaggingMode.SINGLE
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +86,17 @@ class ReviewResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ConsensusUpdate:
+    folder: Folder
+    task: ImageTask
+    plan: ReviewPlan
+    settings: AnalysisSettings
+    result: ConsensusResult | None = None
+    error: str = ""
+    jpeg: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PreviewResult:
     folder: Folder
     index: int
@@ -112,7 +133,10 @@ class SaveResult:
     outcomes: list[SaveOutcome]
 
 
-Result = ScanResult | TagResult | ReviewResult | PreviewResult | FullImageResult | SaveResult
+Result = (
+    ScanResult | TagResult | ReviewResult | ConsensusUpdate | PreviewResult
+    | FullImageResult | SaveResult
+)
 
 
 class _Lane:
@@ -141,6 +165,8 @@ class Background:
         self._preview = _Lane("image preview")
         self._tagger_key: tuple[str, str | None, str] | None = None
         self._tagger: Tagger | None = None
+        self._ensemble: ConsensusEngine | None = None
+        self._ensemble_key: tuple[TaggingMode, str] | None = None
         self._eligible: frozenset[str] | None = None
         self._reviewer_key: tuple[str, str] | None = None
         self._reviewer: VisionReviewer | None = None
@@ -207,6 +233,10 @@ class Background:
     def _analyze(self, folder: Folder, tasks: list[ImageTask], settings: AnalysisSettings) -> None:
         if folder.stopped.is_set():
             return
+        if settings.mode != TaggingMode.SINGLE:
+            self._analyze_consensus(folder, tasks, settings)
+            return
+        self._ensemble = None
         try:
             tagger = self._load_tagger(settings)
         except Exception as error:
@@ -217,14 +247,15 @@ class Background:
             return
         maximum = tagger.default_max_tags if settings.max_tags is None else settings.max_tags
         prediction_filter = PredictionFilter(frozenset(), maximum or None)
-        threshold = tagger.default_threshold if settings.threshold is None else settings.threshold
         size = default_batch_size(tagger)
         review_error = ""
         for offset in range(0, len(tasks), size):
             if folder.stopped.is_set():
                 return
             batch = tasks[offset : offset + size]
-            predictions = self._predict(folder, tagger, batch, threshold, prediction_filter)
+            predictions = self._predict(
+                folder, tagger, batch, settings.threshold, prediction_filter
+            )
             for task, tags in predictions:
                 self.results.put(TagResult(folder, task, tags, settings))
             if not settings.review_url or not predictions or folder.stopped.is_set():
@@ -249,12 +280,71 @@ class Background:
                         )
                     )
 
+    def _analyze_consensus(
+        self, folder: Folder, tasks: list[ImageTask], settings: AnalysisSettings,
+    ) -> None:
+        self._tagger = None
+        key = (settings.mode, settings.device)
+        if self._ensemble is None or key != self._ensemble_key:
+            self._ensemble = None
+            try:
+                self._ensemble = ConsensusEngine(
+                    settings.device, vision=settings.mode == TaggingMode.CONSENSUS,
+                )
+                self._ensemble_key = key
+            except Exception as error:
+                for task in tasks:
+                    self.results.put(TagResult(folder, task, error=str(error)))
+                return
+        for task in tasks:
+            if folder.stopped.is_set():
+                return
+            try:
+                with load_image(task.source) as image:
+                    plan, = self._ensemble.prepare([image])
+                    jpeg = review_jpeg(image) if plan.routed else None
+                if jpeg is not None:
+                    self.results.put(ConsensusUpdate(folder, task, plan, settings, jpeg=jpeg))
+                    self.review_consensus(folder, task, plan, settings, jpeg)
+                else:
+                    result = resolve(plan, {}, settings.max_tags)
+                    self.results.put(ConsensusUpdate(folder, task, plan, settings, result))
+            except Exception as error:
+                self.results.put(TagResult(folder, task, error=str(error)))
+
+    def review_consensus(
+        self, folder: Folder, task: ImageTask, plan: ReviewPlan, settings: AnalysisSettings,
+        jpeg: bytes,
+    ) -> None:
+        self._review.submit(partial(self._finish_consensus, folder, task, plan, settings, jpeg))
+
+    def _finish_consensus(
+        self, folder: Folder, task: ImageTask, plan: ReviewPlan, settings: AnalysisSettings,
+        jpeg: bytes,
+    ) -> None:
+        if folder.stopped.is_set():
+            return
+        try:
+            reviewer = self._get_reviewer(settings)
+            result = finish(plan, jpeg, reviewer, settings.max_tags)
+            self.results.put(ConsensusUpdate(folder, task, plan, settings, result))
+        except Exception as error:
+            self.results.put(ConsensusUpdate(folder, task, plan, settings, error=str(error),
+                                             jpeg=jpeg))
+
+    def _get_reviewer(self, settings: AnalysisSettings) -> VisionReviewer:
+        key = (settings.review_url, settings.review_model)
+        if self._reviewer is None or self._reviewer_key != key:
+            self._reviewer = VisionReviewer(*key, ())
+            self._reviewer_key = key
+        return self._reviewer
+
     def _predict(
         self,
         folder: Folder,
         tagger: Tagger,
         batch: list[ImageTask],
-        threshold: float,
+        threshold: float | None,
         prediction_filter: PredictionFilter,
     ) -> list[tuple[ImageTask, tuple[TagPrediction, ...]]]:
         loaded: list[ImageTask] = []
@@ -318,15 +408,10 @@ class Background:
             return
         self.results.put(ReviewResult(folder, task))
         try:
-            key = (settings.review_url, settings.review_model)
-            if self._reviewer is None or self._reviewer_key != key:
-                self._reviewer = VisionReviewer(*key, eligible)
-                self._reviewer_key = key
-            else:
-                # Keep the endpoint's response-format compatibility state across batches.
-                self._reviewer.eligible = eligible
+            reviewer = self._get_reviewer(settings)
+            reviewer.eligible = eligible
             with load_image(task.source) as image:
-                proposals = self._reviewer.propose_removals(image, tags)
+                proposals = reviewer.propose_removals(image, tags)
             self.results.put(ReviewResult(folder, task, proposals))
         except Exception as error:
             self.results.put(ReviewResult(folder, task, error=str(error)))

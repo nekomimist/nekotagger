@@ -18,11 +18,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nekotagger.consensus import TaggingMode
 from nekotagger.errors import InputError
 from nekotagger.gui_workers import AnalysisSettings
 from nekotagger.vision_review import VisionReviewer
 
-MODELS = (("oppai-oracle", "v1.1"), ("oppai-oracle", "v1"), ("camie-v2", None))
+MODELS = {
+    ("oppai-oracle", "v1.1"): "OppaiOracle V1.1",
+    ("oppai-oracle", "v1"): "OppaiOracle V1",
+    ("camie-v2", None): "Camie Tagger v2",
+    ("pixai-v1", None): "PixAI Tagger v1.0",
+}
 DEVICE = re.compile(r"auto|cpu|cuda(?::[0-9]+)?")
 MAX_TAGS = 100_000
 
@@ -74,6 +80,12 @@ def load_inference_settings(store: QSettings) -> AnalysisSettings:
         _check_review_settings(url, model)
     except InputError:
         url = model = ""
+    try:
+        mode = TaggingMode(read("mode") or defaults.mode)
+    except ValueError:
+        mode = defaults.mode
+    if mode == TaggingMode.CONSENSUS and not url:
+        mode = defaults.mode
     return AnalysisSettings(
         tagger=tagger,
         variant=variant,
@@ -83,11 +95,13 @@ def load_inference_settings(store: QSettings) -> AnalysisSettings:
         keep_underscores=bool(store.value("inference/keep_underscores", False, type=bool)),
         review_url=url,
         review_model=model,
+        mode=mode,
     )
 
 
 def save_inference_settings(store: QSettings, settings: AnalysisSettings) -> bool:
     values = {
+        "mode": settings.mode.value,
         "tagger": settings.tagger,
         "variant": settings.variant,
         "device": settings.device,
@@ -114,9 +128,18 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("推論設定")
         self.setMinimumWidth(440)
         form = QFormLayout(self)
+        self.mode = QComboBox(self)
+        for mode_label, mode in (
+            ("3モデル統合 + Vision LLM (推奨)", TaggingMode.CONSENSUS),
+            ("3モデル多数決", TaggingMode.MAJORITY),
+            ("単一Tagger", TaggingMode.SINGLE),
+        ):
+            self.mode.addItem(mode_label, mode.value)
+        self.mode.setCurrentIndex(self.mode.findData(settings.mode.value))
         self.model = QComboBox(self)
-        self.model.addItems(("OppaiOracle V1.1", "OppaiOracle V1", "Camie Tagger v2"))
-        self.model.setCurrentIndex(MODELS.index(_model_choice(settings.tagger, settings.variant)))
+        for choice, model_name in MODELS.items():
+            self.model.addItem(model_name, choice)
+        self.model.setCurrentText(MODELS[_model_choice(settings.tagger, settings.variant)])
         self.device = QComboBox(self)
         self.device.setEditable(True)
         self.device.addItems(("auto", "cpu", "cuda:0"))
@@ -136,6 +159,7 @@ class SettingsDialog(QDialog):
         self.review_model = QLineEdit(settings.review_model, self)
         label = QLabel("URL とモデル名を指定すると、レビュー先に画像とタグを送信します。", self)
         label.setWordWrap(True)
+        form.addRow("タグ付け方式", self.mode)
         form.addRow("Tagger", self.model)
         form.addRow("デバイス", self.device)
         form.addRow("しきい値 (0〜1)", self.threshold)
@@ -144,6 +168,8 @@ class SettingsDialog(QDialog):
         form.addRow("LLM の API URL", self.url)
         form.addRow("LLM モデル名", self.review_model)
         form.addRow(label)
+        self.mode.currentIndexChanged.connect(self._update_mode)
+        self._update_mode()
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
             self,
@@ -152,18 +178,28 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
 
+    def _update_mode(self) -> None:
+        single = self.mode.currentData() == TaggingMode.SINGLE
+        self.model.setEnabled(single)
+        self.threshold.setEnabled(single)
+        self.maximum.setSpecialValueText("モデル既定" if single else "無制限")
+
     def _apply(self) -> None:
         device = self.device.currentText().strip()
         url, model = self.url.text().strip(), self.review_model.text().strip()
         try:
             if not DEVICE.fullmatch(device):
                 raise InputError("デバイスは auto、cpu、cuda、cuda:N から指定してください。")
-            threshold = _parse_threshold(self.threshold.text().strip())
+            mode = TaggingMode(self.mode.currentData())
+            threshold = (_parse_threshold(self.threshold.text().strip())
+                         if mode == TaggingMode.SINGLE else None)
             _check_review_settings(url, model)
+            if mode == TaggingMode.CONSENSUS and not url:
+                raise InputError("3モデル統合にはLLMのAPI URLとモデル名を指定してください。")
         except (InputError, ValueError) as error:
             QMessageBox.warning(self, "推論設定", str(error) or "しきい値は 0〜1 の数値です。")
             return
-        tagger, variant = MODELS[self.model.currentIndex()]
+        tagger, variant = self.model.currentData()
         value = self.maximum.value()
         self.settings = AnalysisSettings(
             tagger,
@@ -174,5 +210,6 @@ class SettingsDialog(QDialog):
             self.underscores.isChecked(),
             url,
             model,
+            mode,
         )
         self.accept()

@@ -6,8 +6,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from nekotagger.consensus import ConsensusResult, ReviewPlan
 from nekotagger.errors import ConflictError, InputError
+from nekotagger.inference import prediction_names
 from nekotagger.output import OutputJob, write_text_atomic
+from nekotagger.ratings import canonical_rating
 from nekotagger.tag_filters import normalize_tag_name
 from nekotagger.types import TagPrediction
 
@@ -30,6 +33,10 @@ class ImageRow:
     tagger: Stage = "idle"
     review: Stage = "idle"
     request: int = 0
+    consensus: ConsensusResult | None = None
+    consensus_plan: ReviewPlan | None = None
+    review_jpeg: bytes | None = None
+    consensus_max: int | None = None
     tag_error: str = ""
     review_error: str = ""
     file_error: str = ""
@@ -46,6 +53,13 @@ class ImageRow:
             for tag, reason in self.proposals.items()
             if normalize_tag_name(tag) in tags
         ]
+
+    def predicted_names(self) -> Tags | None:
+        if self.consensus is not None:
+            return self.consensus.names(self.keep_underscores)
+        if self.predictions is not None:
+            return prediction_names(self.predictions, keep_underscores=self.keep_underscores)
+        return None
 
 
 def parse_tags(data: bytes) -> Tags:
@@ -75,9 +89,37 @@ def validate_tag(tag: str) -> str:
     return tag
 
 
-def edit_tags(tags: Tags, operation: EditOperation, tag: str, replacement: str = "") -> Tags:
+def replace_rating(tags: Tags, rating: str | None) -> Tags:
+    """Replace even legacy aliases in-place; leave unrelated draft tags verbatim."""
+    result = []
+    pending = rating
+    for tag in tags:
+        if canonical_rating(tag) is None:
+            result.append(tag)
+        elif pending is not None:
+            result.append(pending)
+            pending = None
+    if pending is not None:
+        result.append(pending)
+    return tuple(result)
+
+
+def edit_tags(
+    tags: Tags, operation: EditOperation, tag: str, replacement: str = "", *,
+    integrated: bool = False,
+) -> Tags:
     key = normalize_tag_name(tag)
     keys = tuple(map(normalize_tag_name, tags))
+    if integrated:
+        key = canonical_rating(tag) or key
+        keys = tuple(canonical_rating(t) or t for t in keys)
+        if operation == "add" and (rating := canonical_rating(tag)):
+            return replace_rating(tags, rating)
+        if operation == "rename" and key in keys and (rating := canonical_rating(replacement)):
+            renamed = tuple(
+                rating if match == key else old for old, match in zip(tags, keys, strict=True)
+            )
+            return replace_rating(renamed, rating)
     if operation == "add":
         return tags if key in keys else (*tags, tag)
     if operation == "remove":
@@ -86,7 +128,7 @@ def edit_tags(tags: Tags, operation: EditOperation, tag: str, replacement: str =
     if key not in keys:
         return tags
     if new_key != key and new_key in keys:
-        return edit_tags(tags, "remove", tag)
+        return edit_tags(tags, "remove", tag, integrated=integrated)
     first = keys.index(key)
     return tuple(
         replacement if index == first else value

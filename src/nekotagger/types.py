@@ -15,15 +15,20 @@ class TagPrediction:
 
     name: str
     confidence: float
+    # Adapters with per-category cutoffs supply the cutoff used for this tag.
+    threshold: float | None = None
 
 
 class Tagger(Protocol):
     """Interface implemented by model-specific tagger adapters."""
 
     name: str
-    default_threshold: float
     default_max_tags: int
     active_device: str
+
+    @property
+    def default_threshold(self) -> float | None:
+        """Return the scalar default, or None for category-specific defaults."""
 
     def load(self) -> None:
         """Download assets if needed and initialize the inference backend."""
@@ -32,10 +37,10 @@ class Tagger(Protocol):
         self,
         images: Sequence[Image.Image],
         *,
-        threshold: float,
+        threshold: float | None,
         max_tags: int | None,
     ) -> list[list[TagPrediction]]:
-        """Return confidence-sorted predictions for every image."""
+        """Return confidence-sorted predictions, using the model defaults for None."""
 
 
 @runtime_checkable

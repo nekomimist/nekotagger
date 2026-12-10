@@ -1,7 +1,8 @@
 # nekotagger
 
-[Grio43/OppaiOracle](https://huggingface.co/Grio43/OppaiOracle) と
-[Camais03/camie-tagger-v2](https://huggingface.co/Camais03/camie-tagger-v2)
+[OppaiOracle](https://huggingface.co/Grio43/OppaiOracle)、
+[Camie Tagger v2](https://huggingface.co/Camais03/camie-tagger-v2)、
+[PixAI Tagger v1.0](https://huggingface.co/pixai-labs/pixai-tagger-v1.0)
 に対応する、拡張可能な画像taggerです。CLIでは、単一画像は標準出力へ、
 ディレクトリは画像の相対構造を保った `.txt` ファイルへタグを出力します。
 デスクトップGUIでは、画像を見ながらタグを確認・編集できます。
@@ -15,7 +16,7 @@ uv sync
 ```
 
 初回のモデル利用時にHugging FaceからONNXモデルを取得します。OppaiOracle V1.1は
-約1GB、Camie v2は約789MB（別途メタデータ約7.8MB）です。CUDA 12/cuDNN 9の
+約1GB、Camie v2は約789MB（別途メタデータ約7.8MB）、PixAI v1.0は約982MBです。CUDA 12/cuDNN 9の
 Pythonランタイムも依存に含まれるため、初回セットアップには数GBの空き容量が必要です。
 モデルはHugging Faceの共有キャッシュに保存され、リポジトリ内にはコピーされません。
 キャッシュ場所を変える場合は `HF_HOME` を設定してください。
@@ -33,19 +34,27 @@ uv run --extra gui nekotagger-gui ./images -r -o ./tags
 同名の画像には、CLIの `--skip-existing` と同じ順番で `.txt` と `_1.txt` などを割り当てます。
 過去に `--numbered` で複数世代を書き出した場合、番号から元画像や世代を判定することはできません。
 
-- ファイルを選ぶと、右側でプレビュー、保存予定のタグ、削除候補と理由を確認できます。
-  ウィンドウの高さを広げると、タグと候補を一度に多く表示できます。
+- 「推論設定」の「タグ付け方式」で「3モデル統合 + Vision LLM (推奨)」を選ぶと、
+  CLI の `--mode consensus` と同じ判定を使います。LLM の API URL とモデル名を入力してください。
+  LLM を使わずに投票だけで判定するには「3モデル多数決」を選びます。初期設定は「単一Tagger」です。
+- 統合結果は画像を選んで確認できます。「保存するタグ」のタグを選ぶと、票数、投票したモデル、
+  採用・保留の理由が表示されます。LLM に照会したタグには観察結果と根拠も付きます。
+  「選んだタグを外す」で取り除き、「保留・未追加のタグ」を開くと候補を個別に追加できます。
+- 「保存するrating」で区分を1つ選べます。「投票内訳」を開くと、各モデルの投票先、
+  しきい値を通った元ラベルとスコア、棄権理由を確認できます。区分を選び直すと既存の
+  ratingを置き換え、「保存しない」を選ぶとratingを外します。
+- 「選択画像をタグ付け」は選択中の方式で予測をやり直します。既存のタグや手直ししたタグに
+  新しい予測を適用するには「予測を反映…」で追加・削除の差分を確認します。
+  LLM 確認に失敗したときは「LLM確認だけ再試行」で3モデルの投票結果を再利用できます。
 - 「プレビューを拡大」で元画像を開き、ホイールでポインター位置を中心に拡大・縮小できます。
   ドラッグで表示位置を移動し、「100%」で等倍に切り替えられます。
 - 行のチェックや Shift/Ctrl で画像を複数選び、「一括編集」で同じタグを追加・削除・リネームできます。
   操作を反映する前に、変更する件数と編集待ちの件数を表示します。
-- 「推論設定」のAPI URLとモデル名を指定すると、Vision LLMの候補が順次届きます。
-  CLIと同じく、画像とタグを指定先に送信します。候補ごとに「保持」または「削除」を選べます。
-  「OK」で確定した推論設定は、次回の起動時にも復元します。起動オプションでレビュー先を指定すると、
+- 保存予定のタグから削除候補を探すには、タグ付けボタン横のメニューで「現在のタグをLLMでレビュー」を
+  選びます。単一TaggerでLLMを設定した場合は、新しい予測も自動でレビューします。
+  表示された候補ごとに「保持」または「削除」を選べます。
+- 「OK」で確定した推論設定は次回の起動時にも復元します。起動オプションでレビュー先を指定すると、
   その起動時の設定を上書きできます。APIキーは環境変数 `NEKOTAGGER_REVIEW_API_KEY` から読み込みます。
-- LLMの設定後に「選択画像を解析」を押すと、タグがある画像は現在のタグをLLMでレビューし、
-  タグのない画像はTaggerから処理します。Taggerからやり直すには、ボタン横のメニューで
-  「Tagger から再解析」を選びます。新しい予測を採用するには、右側の「予測タグで置き換える」を押します。
 - 「元に戻す」で一括操作を含む直前の編集を取り消せます。「保存」または `Ctrl+S` で
   未保存のタグを書き込みます。失敗した行は未保存のまま残ります。
 
@@ -105,6 +114,38 @@ uv run nekotagger /data/images -r --skip-existing
 
 ## モデルとタグ設定
 
+### 3モデルを組み合わせる
+
+`--mode consensus` はOppaiOracle V1.1、Camie v2、PixAI v1.0をそれぞれの既定しきい値で動かし、
+原則として2票以上のタグを採用します。競合する2票の候補はOppaiOracle＋Camieを優先して確認し、
+強い単独票はOppaiOracleを優先して画像あたり最大3タグを確認します。
+Vision LLMには画像と対象属性の選択肢を送り、照会した候補は観察結果が裏付けた場合に採用します。
+照会しなかった単独票は保留です。CLIは採用タグを出力します。
+
+```bash
+uv run nekotagger image.png --mode consensus --review-url http://localhost:1234/v1 --review-model your-vision-model
+uv run nekotagger ./images -r -o ./tags --mode majority
+```
+
+`--mode majority` は2票以上のタグを採用し、LLMへの問い合わせを省きます。
+どちらの方式も集計前に候補を件数で打ち切らず、`--max-tags` は採用判定後に適用します。
+既定の件数は無制限です。カテゴリや個別タグの除外は投票前に適用します。
+統合モードのLLM確認が失敗した画像は出力を見送り、ディレクトリ処理では残りを続行して終了コード1を返します。
+
+### 3モデルのrating投票
+
+`consensus` と `majority` は閲覧区分を `rating:general`、`rating:sensitive`、
+`rating:questionable`、`rating:explicit` の4区分に揃えます。各モデルは既定しきい値を
+通ったratingのうち最高点の1区分に投票し、2票以上集まった区分を1つだけ出力します。
+最高点が同点、候補なし、第一候補が除外対象の場合、そのモデルは棄権します。
+2票に届かなければratingは保留です。ratingの投票にはLLMを使いません。
+
+採用したratingは `--max-tags` の件数に含め、上限内に1枠確保します。
+`--exclude-category rating` で全区分を除外できます。`--exclude-tag rating:s` は
+`rating_sensitive` と `rating:sensitive` にも効きます。単一Taggerでの出力はモデル固有の表記です。
+
+### 単一Taggerを使う
+
 既定はOppaiOracle V1.1（448×448）、threshold 0.65、confidence順の最大50タグです。
 
 ```bash
@@ -113,6 +154,9 @@ uv run nekotagger image.png --variant v1
 
 # Camie Tagger v2（512×512、70,527タグ）
 uv run nekotagger image.png --tagger camie-v2
+
+# PixAI Tagger v1.0（1008×1008、30,877タグ）
+uv run nekotagger image.png --tagger pixai-v1
 
 # 閾値と件数を変更（0は件数制限なし）
 uv run nekotagger image.png --threshold 0.76 --max-tags 0
@@ -126,7 +170,12 @@ OppaiOracleの出力から常に除外します。
 
 Camie v2の既定thresholdは、モデル作者がmacro最適化として推奨する `0.492` です。
 より頻出タグ寄りのmicro最適化値を使う場合は `--threshold 0.614` を指定します。
-`--variant` はOppaiOracle専用で、Camie v2と同時には指定できません。
+`--variant` はOppaiOracle専用です。
+
+PixAI v1.0は、既定でモデル推奨のカテゴリ別しきい値を使います。
+一般タグは0.17、キャラクターは0.27、作風は0.15、作品は0.24、メタは0.17、閲覧区分は0.41です。
+`--threshold` を指定すると全カテゴリに同じ値を使います。
+GUIでは「推論設定」の「Tagger」で「PixAI Tagger v1.0」を選びます。
 
 ## タグの除外
 
@@ -143,7 +192,8 @@ uv run nekotagger image.png --exclude-named
 ```
 
 利用できるカテゴリは `general`, `artist`, `copyright`, `character`, `meta`,
-`rating`, `year` です。`rating` と `year` はCamie v2のモデル内蔵カテゴリです。
+`rating`, `year`, `style` です。PixAI v1.0は作風や作者名を `style` に分類します。
+`year` はCamie v2で使えます。
 
 カテゴリの意味と代表例:
 
@@ -151,6 +201,7 @@ uv run nekotagger image.png --exclude-named
 | --- | --- | --- |
 | `general` | 画像に見えている人物、物、特徴、構図 | `1girl`, `long_hair`, `blue_eyes` |
 | `artist` | 作者・サークル名 | `kantoku`, `refeia` |
+| `style` | PixAI v1.0が推定した作風 | `bkub`, `ebifurya` |
 | `copyright` | 作品、シリーズ、フランチャイズ名 | `kantai_collection`, `umamusume`, `onii-chan_wa_oshimai!` |
 | `character` | キャラクター名 | `hatsune_miku`, `rem_(re:zero)` |
 | `meta` | 画像・投稿・制作方法・管理状態に関する情報 | `highres`, `official_art`, `commentary_request`, `ai-generated` |
@@ -159,7 +210,8 @@ uv run nekotagger image.png --exclude-named
 
 Danbooruの `copyright` は法律上の著作権表示という意味ではなく、主に作品・シリーズ名を
 表します。`--exclude-named` は `artist`, `copyright`, `character` をまとめて除外し、
-`general` と `meta` は残します。
+`general` と `meta` は残します。PixAI v1.0の内蔵カテゴリを使うときは
+`style`, `copyright`, `character` を除外します。
 
 `meta` は範囲が広いため、`--exclude-category meta` を指定すると `ai-generated` だけでなく
 `highres`, `official_art`, `translation_request` なども除外されます。AI生成タグだけを
@@ -173,8 +225,7 @@ uv run nekotagger image.png --exclude-named
 uv run nekotagger image.png --exclude-tag ai-generated
 ```
 
-Camie v2はモデルと一緒に配布されるタグメタデータを使用するため、カテゴリ除外に
-外部辞書は不要です。70,527タグすべてにモデル固有のカテゴリがあります。
+Camie v2とPixAI v1.0は、モデルに付属するメタデータで全タグのカテゴリを判定できます。
 
 OppaiOracleのカテゴリ情報は
 [ThetaCursed/danbooru-2026-clean-metadata](https://huggingface.co/datasets/ThetaCursed/danbooru-2026-clean-metadata)
@@ -183,7 +234,7 @@ OppaiOracleのカテゴリ情報は
 ネットワークへ接続せずキャッシュを使用します。
 
 独自に取得した同じスキーマのファイルを使う場合は `--tag-metadata` を指定します。
-Camie v2でも明示指定した場合は、モデル内蔵カテゴリの代わりにそのファイルを使用します。
+Camie v2とPixAI v1.0でも明示指定した場合は、そのファイルのカテゴリを使用します。
 
 ```bash
 uv run nekotagger image.png \
@@ -207,7 +258,7 @@ uv run nekotagger image.png --exclude-tags-file exclude-tags.txt
 
 ## Vision LLMで削除候補を確認する（実験機能）
 
-`--review-url` と `--review-model` を指定すると、画像とタグを指定先の
+単一Taggerモードで `--review-url` と `--review-model` を指定すると、画像とタグを指定先の
 OpenAI互換APIに送ります。URLにはAPIのベースURL、モデル名には画像入力に
 対応したモデルのIDを指定してください。認証が必要なサーバーでは環境変数
 `NEKOTAGGER_REVIEW_API_KEY` にBearerトークンを設定します。
@@ -216,7 +267,7 @@ OpenAI互換APIに送ります。URLにはAPIのベースURL、モデル名に�
 uv run nekotagger ./images -o ./reviewed --numbered --review-url http://localhost:1234/v1 --review-model your-vision-model
 ```
 
-既定のOppaiOracle、`--tagger camie-v2` のどちらでも使えます。タグの除外と
+どのtaggerでも使えます。タグの除外と
 `--max-tags` の適用後、画像で確認できる `general` タグを最大50件ずつ送ります。
 1回目で誤りの候補を挙げ、候補があった場合だけ、別のリクエストで同じ画像を
 再確認します。作者・作品・キャラクター名、辞書にないタグ、元作品との比較が
@@ -247,8 +298,9 @@ uv run nekotagger image.png --device cpu
 
 `auto` はCUDA device 0を試し、利用できなければ警告してCPUへフォールバックします。
 `cuda` または `cuda:N` は厳格指定で、CUDAを初期化できなければエラーにします。
-ディレクトリ処理の既定バッチサイズはCUDAで4、CPUで1です。必要なら
-`--batch-size` で調整できます。
+ディレクトリ処理の既定バッチサイズは単一TaggerでCUDAなら4、CPUなら1、3モデルを使う方式では1です。必要なら
+`--batch-size` で調整できます。PixAI v1.0のONNXモデルは入力が1枚固定なので、
+バッチ内の画像を順番に推論します。
 
 ## 対応画像と失敗時の動作
 
@@ -260,6 +312,8 @@ uv run nekotagger image.png --device cpu
 透過部分のRGB `(114, 114, 114)` への合成、拡大しないbilinear letterbox、
 padding mask、mean/std 0.5の正規化を行います。Camie v2はRGB
 `(124, 116, 104)` のLanczos letterbox（小さい画像は拡大）とImageNet正規化を行います。
+PixAI v1.0は透過部分を白に合成し、縦横比を保ってbilinearでリサイズします。
+余白を黒で埋め、画素値を −1〜1 に正規化します。
 
 ## 開発
 
@@ -269,7 +323,7 @@ uv run ruff check .
 uv run --extra gui mypy
 ```
 
-実モデルを取得してOppaiOracle V1/V1.1とCamie v2をスモークテストする場合:
+全taggerの実モデルを取得してスモークテストする場合:
 
 ```bash
 NEKOTAGGER_TEST_DEVICE=cuda:0 uv run pytest --run-model tests/test_model_smoke.py
@@ -298,5 +352,9 @@ Hugging Faceリポジトリから共有キャッシュへ取得します。モ�
 記載されている `p1atdev/danbooru-2024` には、確認時点で明示的なライセンス表示が
 ありません。
 
-どちらのアダプタも、モデル配布物の公開I/O・メタデータ仕様に基づく独立実装です。
+PixAI Tagger v1.0には、公式モデルをFP16に変換した
+[nocturnaのONNX版](https://huggingface.co/nocturna/pixai-tagger-v1.0-onnx/tree/2d0a6a9e85c0152212e07d0c6529bda4ccac21f4)
+を使用します。元モデルと変換版のライセンスはApache License 2.0です。
+
+各アダプタは、モデル配布物の公開I/O・メタデータ仕様に基づく独立実装です。
 作者の推論・学習・UIコードは複製していません。

@@ -14,6 +14,7 @@ from nekotagger.types import TagPrediction
 class TagCategory(str, Enum):
     GENERAL = "general"
     ARTIST = "artist"
+    STYLE = "style"
     COPYRIGHT = "copyright"
     CHARACTER = "character"
     META = "meta"
