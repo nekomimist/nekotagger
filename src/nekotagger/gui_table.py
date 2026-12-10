@@ -32,6 +32,8 @@ ROOT_INDEX = QModelIndex()
 
 
 def row_status(row: ImageRow) -> str:
+    if row.external_conflict:
+        return "外部変更の確認待ち"
     if row.file_error:
         return "タグファイルを読めません"
     if row.save_error:

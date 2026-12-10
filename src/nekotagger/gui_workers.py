@@ -22,8 +22,9 @@ from nekotagger.consensus import (
     resolve,
     review_jpeg,
 )
-from nekotagger.errors import ModelError
-from nekotagger.gui_state import ImageRow, Tags, read_row, save_tags
+from nekotagger.errors import ConflictError, ModelError
+from nekotagger.gui_state import AnalysisSettings as AnalysisSettings
+from nekotagger.gui_state import ImageRow, Tags, read_row, save_tags, source_stamp
 from nekotagger.images import discover_images, load_image
 from nekotagger.inference import default_batch_size, predict_batch
 from nekotagger.output import stable_output_jobs
@@ -31,19 +32,6 @@ from nekotagger.tag_filters import PredictionFilter, normalize_tag_name
 from nekotagger.taggers.registry import create_tagger
 from nekotagger.types import Tagger, TagPrediction
 from nekotagger.vision_review import VisionReviewer, reviewable_saved_tags, reviewable_tags
-
-
-@dataclass(frozen=True, slots=True)
-class AnalysisSettings:
-    tagger: str = "oppai-oracle"
-    variant: str | None = None
-    device: str = "auto"
-    threshold: float | None = None
-    max_tags: int | None = None
-    keep_underscores: bool = False
-    review_url: str = ""
-    review_model: str = ""
-    mode: TaggingMode = TaggingMode.SINGLE
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +63,7 @@ class TagResult:
     predictions: tuple[TagPrediction, ...] | None = None
     settings: AnalysisSettings | None = None
     error: str = ""
+    eligible: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +107,8 @@ class SaveTask:
     target: Path
     tags: Tags
     previous: bytes | None
+    source: Path | None = None
+    stamp: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +116,7 @@ class SaveOutcome:
     task: SaveTask
     data: bytes | None
     error: str = ""
+    conflict: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,29 +248,30 @@ class Background:
             predictions = self._predict(
                 folder, tagger, batch, settings.threshold, prediction_filter
             )
-            for task, tags in predictions:
-                self.results.put(TagResult(folder, task, tags, settings))
-            if not settings.review_url or not predictions or folder.stopped.is_set():
-                continue
-            if self._eligible is None and not review_error:
+            if settings.review_url and predictions and self._eligible is None and not review_error:
                 try:
                     self._eligible = reviewable_tags(tagger, None)
                 except Exception as error:
                     review_error = str(error)
             for task, tags in predictions:
-                if self._eligible is None:
+                names = tuple(tag.name for tag in tags)
+                eligible = (
+                    self._eligible.intersection(map(normalize_tag_name, names))
+                    if self._eligible is not None else None
+                )
+                self.results.put(TagResult(folder, task, tags, settings, eligible=eligible))
+                if not settings.review_url or folder.stopped.is_set():
+                    continue
+                if eligible is None:
                     self.results.put(ReviewResult(folder, task, error=review_error))
                 else:
-                    self._review.submit(
-                        partial(
-                            self._run_review,
-                            folder,
-                            task,
-                            tuple(tag.name for tag in tags),
-                            settings,
-                            self._eligible,
-                        )
-                    )
+                    self.review_tags(folder, task, names, settings, eligible)
+
+    def review_tags(
+        self, folder: Folder, task: ImageTask, tags: Tags, settings: AnalysisSettings,
+        eligible: frozenset[str],
+    ) -> None:
+        self._review.submit(partial(self._run_review, folder, task, tags, settings, eligible))
 
     def _analyze_consensus(
         self, folder: Folder, tasks: list[ImageTask], settings: AnalysisSettings,
@@ -454,8 +447,17 @@ class Background:
         outcomes = []
         for task in tasks:
             try:
+                if task.source is not None:
+                    try:
+                        stamp = source_stamp(task.source)
+                    except OSError as error:
+                        raise ConflictError(str(error)) from error
+                    if stamp != task.stamp:
+                        raise ConflictError("元画像が変更されています。")
                 data = save_tags(task.target, task.tags, task.previous)
                 outcomes.append(SaveOutcome(task, data))
+            except ConflictError as error:
+                outcomes.append(SaveOutcome(task, None, str(error), conflict=True))
             except Exception as error:
                 outcomes.append(SaveOutcome(task, None, str(error)))
         self.results.put(SaveResult(folder, outcomes))

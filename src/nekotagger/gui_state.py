@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from nekotagger.consensus import ConsensusResult, ReviewPlan
+from nekotagger.consensus import ConsensusResult, ReviewPlan, TaggingMode
 from nekotagger.errors import ConflictError, InputError
 from nekotagger.inference import prediction_names
 from nekotagger.output import OutputJob, write_text_atomic
@@ -17,6 +17,24 @@ from nekotagger.types import TagPrediction
 EditOperation = Literal["add", "remove", "rename"]
 Stage = Literal["idle", "queued", "running", "done", "failed"]
 Tags = tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisSettings:
+    tagger: str = "oppai-oracle"
+    variant: str | None = None
+    device: str = "auto"
+    threshold: float | None = None
+    max_tags: int | None = None
+    keep_underscores: bool = False
+    review_url: str = ""
+    review_model: str = ""
+    mode: TaggingMode = TaggingMode.SINGLE
+
+
+def source_stamp(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns
 
 
 @dataclass(slots=True)
@@ -41,6 +59,11 @@ class ImageRow:
     review_error: str = ""
     file_error: str = ""
     save_error: str = ""
+    source_stamp: tuple[int, int] | None = None
+    external_conflict: bool = False
+    task_settings: AnalysisSettings | None = None
+    review_tags: Tags | None = None
+    review_eligible: frozenset[str] | None = None
 
     @property
     def dirty(self) -> bool:
@@ -71,6 +94,10 @@ def parse_tags(data: bytes) -> Tags:
 
 def read_row(job: OutputJob, root: Path) -> ImageRow:
     row = ImageRow(job, job.source.relative_to(root).as_posix())
+    try:
+        row.source_stamp = source_stamp(job.source)
+    except OSError as error:
+        row.file_error = str(error)
     try:
         data = job.target.read_bytes()
         row.draft = row.saved_tags = parse_tags(data)

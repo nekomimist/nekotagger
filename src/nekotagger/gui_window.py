@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from itertools import count
 from pathlib import Path
 from queue import Empty
 from threading import Event
@@ -37,12 +40,14 @@ from PySide6.QtWidgets import (
 from nekotagger.consensus import TaggingMode
 from nekotagger.errors import InputError
 from nekotagger.gui_consensus import ConsensusEditor, RatingEditor
+from nekotagger.gui_project import Project
 from nekotagger.gui_settings import SettingsDialog, save_inference_settings
 from nekotagger.gui_state import (
     EditOperation,
     ImageRow,
     Tags,
     edit_tags,
+    read_row,
     replace_rating,
     validate_tag,
 )
@@ -116,14 +121,22 @@ class MainWindow(QMainWindow):
         self.resize(1250, 760)
         self.setMinimumSize(790, 530)
         self.settings = settings or AnalysisSettings()
+        self.review_urls = {self.settings.review_url.rstrip("/")}
         self.settings_store = settings_store
         self.output_root = output_root
         self.folder: Folder | None = None
+        self.project: Project | None = None
+        self.project_changes: set[int] = set()
+        self.project_info_changed = False
+        self.project_error = ""
         self.background = Background()
         self.history: list[list[Edit]] = []
         self.preview_pending: set[int] = set()
+        self.preview_invalidated: set[int] = set()
         self.preview_unavailable: set[int] = set()
         self.zoom_request = 0
+        self.zoom_source: Path | None = None
+        self.zoom_cancel = Event()
         self.zoom_dialog: ImagePreviewDialog | None = None
         self.scanning = False
         self.saving = False
@@ -140,6 +153,17 @@ class MainWindow(QMainWindow):
         self.open_button = QPushButton("フォルダーを開く…")
         self.open_button.clicked.connect(self._choose_folder)
         toolbar.addWidget(self.open_button)
+        project_button = QPushButton("作業ファイル")
+        project_menu = QMenu(project_button)
+        self.create_project_action = project_menu.addAction(
+            "作業ファイルを作成…", self._choose_new_project,
+        )
+        self.open_project_action = project_menu.addAction(
+            "作業ファイルを開く…", self._choose_project,
+        )
+        self.retry_checkpoint = project_menu.addAction("自動保存を再試行", self._checkpoint)
+        project_button.setMenu(project_menu)
+        toolbar.addWidget(project_button)
         self.output_button = QPushButton("出力先…")
         output_menu = QMenu(self.output_button)
         output_menu.addAction("画像と同じフォルダー", self._use_image_folder)
@@ -235,6 +259,9 @@ class MainWindow(QMainWindow):
         self.editor_info.setWordWrap(True)
         self.editor_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         editor_layout.addWidget(self.editor_info)
+        self.resolve_conflict = QPushButton("変更されたファイルを確認…")
+        self.resolve_conflict.clicked.connect(self._resolve_external)
+        editor_layout.addWidget(self.resolve_conflict)
         self.preview = _plain_label()
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setFixedHeight(140)
@@ -337,6 +364,7 @@ class MainWindow(QMainWindow):
 
         self.view.selectionModel().selectionChanged.connect(self._selection_changed)
         self.view.selectionModel().currentRowChanged.connect(self._refresh_editor)
+        self.view.selectionModel().currentRowChanged.connect(self._project_focus_changed)
         self.filter_box.currentIndexChanged.connect(self._set_filter)
         self.recursive.toggled.connect(self._change_recursion)
         self.timer = QTimer(self)
@@ -350,6 +378,8 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self.settings, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.settings = dialog.settings
+            self.review_urls.add(self.settings.review_url.rstrip("/"))
+            self.project_info_changed = True
             self.notice = "推論設定を更新しました。次に開始する解析から適用します。"
             if self.settings_store is not None:
                 if save_inference_settings(self.settings_store, self.settings):
@@ -378,6 +408,219 @@ class MainWindow(QMainWindow):
     def _use_image_folder(self) -> None:
         self._set_output(None)
 
+    def _choose_new_project(self) -> None:
+        if not self.folder:
+            return
+        name, _ = QFileDialog.getSaveFileName(
+            self, "新しい作業ファイル", str(self.folder.root / "作業.nekotagger"),
+            "nekotagger 作業ファイル (*.nekotagger)",
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if name:
+            path = Path(name)
+            if path.suffix.lower() != ".nekotagger":
+                path = path.with_name(path.name + ".nekotagger")
+            self.create_project(path)
+
+    def _choose_project(self) -> None:
+        name, _ = QFileDialog.getOpenFileName(
+            self, "作業ファイルを開く", "", "nekotagger 作業ファイル (*.nekotagger)",
+        )
+        if name:
+            self.open_project(Path(name))
+
+    def _project_focus_changed(self) -> None:
+        if self.project:
+            self.project_info_changed = True
+
+    def _write_project(self, project: Project, indexes: Iterable[int]) -> None:
+        assert self.folder is not None
+        project.write(
+            self.folder.root, self.folder.output, self.folder.recursive, self.settings,
+            self._focused(), self.model.rows, indexes,
+        )
+
+    def _checkpoint(self) -> bool:
+        if not self.project or not (self.project_changes or self.project_info_changed):
+            return True
+        try:
+            self._write_project(self.project, self.project_changes)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self.project_error = str(error)
+            self._refresh_status()
+            return False
+        self.project_changes.clear()
+        self.project_info_changed = False
+        if self.project_error:
+            self.project_error = ""
+            self._refresh_status()
+        return True
+
+    def create_project(self, path: Path) -> None:
+        if self.folder is None or self.scanning or self.saving:
+            return
+        project = None
+        try:
+            project = Project.connect(path, create=True)
+            self._write_project(project, range(len(self.model.rows)))
+        except (OSError, sqlite3.Error, ValueError) as error:
+            if project is not None:
+                project.close()
+                project.path.unlink(missing_ok=True)
+            QMessageBox.warning(self, "作業ファイルを作成できません", str(error))
+            return
+        if self.project:
+            self._checkpoint()
+            self.project.close()
+        self.project = project
+        self.project_changes.clear()
+        self.project_info_changed = False
+        self.project_error = ""
+        self.setWindowTitle(f"{path.name} — nekotagger")
+        self.notice = "作業ファイルに自動保存します。"
+        self._refresh_status()
+
+    def open_project(self, path: Path) -> None:
+        if self.saving or (self.project and path.absolute() == self.project.path):
+            return
+        project = None
+        try:
+            project = Project.connect(path)
+            state = project.read()
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RecursionError) as error:
+            if project:
+                project.close()
+            QMessageBox.warning(self, "作業ファイルを開けません", str(error))
+            return
+        if not self._confirm_discard():
+            project.close()
+            return
+        self._switch_folder(state.root, state.output, state.recursive)
+        self.output_root = state.output if state.output != state.root else None
+        self.scanning = False
+        with QSignalBlocker(self.recursive):
+            self.recursive.setChecked(state.recursive)
+        # A project can refer to several endpoints if settings changed mid-batch.
+        destinations = {state.settings.review_url.rstrip("/")}
+        destinations.update(
+            row.task_settings.review_url.rstrip("/") for row in state.rows
+            if row.task_settings and not PENDING.isdisjoint((row.tagger, row.review))
+        )
+        unknown = destinations - self.review_urls - {""}
+        if unknown:
+            answer = QMessageBox.question(
+                self, "作業ファイルのLLM接続先",
+                "以下の接続先で画像・タグの送信を再開しますか?\n" + "\n".join(sorted(unknown)),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self.review_urls.update(unknown)
+        saved_url = state.settings.review_url.rstrip("/")
+        if not saved_url or saved_url in self.review_urls:
+            self.settings = state.settings
+        else:
+            self.settings = replace(state.settings, review_url=self.settings.review_url,
+                                    review_model=self.settings.review_model)
+        self.filter_box.setCurrentIndex(0)
+        self.model.reset_rows(state.rows)
+        self.project = project
+        self.project_changes.update(state.reconciled)
+        self.setWindowTitle(f"{path.name} — nekotagger")
+        if state.rows:
+            focus = state.focus or 0
+            if not 0 <= focus < len(state.rows):
+                focus = 0
+            self.view.setCurrentIndex(self.filtered.index(focus, FILE))
+        self.notice = "作業ファイルを開きました。"
+        self._resume_rows(range(len(state.rows)))
+        self._refresh_editor()
+        self._refresh_status()
+        self._request_previews()
+
+    def _resume_rows(self, indexes: Iterable[int]) -> None:
+        if self.folder is None:
+            return
+        tagging: dict[AnalysisSettings, list[ImageTask]] = {}
+        drafts: dict[AnalysisSettings, list[tuple[ImageTask, Tags]]] = {}
+        for i in indexes:
+            row = self.model.rows[i]
+            if row.file_error or PENDING.isdisjoint((row.tagger, row.review)):
+                continue
+            settings = row.task_settings or self.settings
+            task = ImageTask(i, row.request, row.job.source)
+            if (settings.review_url or settings.mode == TaggingMode.CONSENSUS) and (
+                not settings.review_url or settings.review_url.rstrip("/") not in self.review_urls
+            ):
+                error = "LLM接続先を確認してから再試行してください。"
+                if row.tagger in PENDING:
+                    row.tagger, row.tag_error = "failed", error
+                else:
+                    row.review, row.review_error = "failed", error
+            elif row.tagger in PENDING:
+                tagging.setdefault(settings, []).append(task)
+            elif row.consensus_plan is not None and row.review_jpeg is not None:
+                self.background.review_consensus(
+                    self.folder, task, row.consensus_plan, settings, row.review_jpeg,
+                )
+            elif row.review_tags is not None:
+                if row.review_eligible is None:
+                    drafts.setdefault(settings, []).append((task, row.review_tags))
+                else:
+                    self.background.review_tags(
+                        self.folder, task, row.review_tags, settings, row.review_eligible,
+                    )
+            else:
+                row.review, row.review_error = "failed", "再開に必要な照会内容がありません。"
+            if self.project:
+                self.project_changes.add(i)
+        for settings, tasks in tagging.items():
+            self.background.analyze(self.folder, tasks, settings)
+        for settings, review_tasks in drafts.items():
+            self.background.review(self.folder, review_tasks, settings)
+
+    def _resolve_external(self) -> None:
+        index = self._focused()
+        if index is None or self.folder is None or self.saving:
+            return
+        row = self.model.rows[index]
+        if not row.external_conflict:
+            return
+        fresh = read_row(row.job, self.folder.root)
+        if fresh.file_error:
+            QMessageBox.warning(self, "ファイルを確認できません", fresh.file_error)
+            return
+        source_changed = row.source_stamp != fresh.source_stamp
+        detail = ("変更された画像でタグ付けをやり直します。" if source_changed
+                  else "現在のタグファイルを保存時の基準にします。")
+        answer = QMessageBox.question(
+            self, "外部変更の確認",
+            f"{row.name}\n{detail}\n手直し途中の下書きを残して再開しますか?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if row.draft != row.saved_tags:
+            fresh.draft = row.draft
+        if source_changed:
+            self.model.previews.pop(index, None)
+            self.preview_unavailable.discard(index)
+            if index in self.preview_pending:
+                self.preview_invalidated.add(index)
+            self.zoom_source = None
+            fresh.request = row.request
+            self.model.rows[index] = fresh
+            self._request_analysis([index])
+        else:
+            row.draft = fresh.draft
+            row.saved_tags = fresh.saved_tags
+            row.saved_bytes = fresh.saved_bytes
+            row.external_conflict, row.file_error = False, ""
+            row.save_error = ""
+            self._resume_rows([index])
+        self._rows_changed({index})
+
     def _set_output(self, output: Path | None) -> None:
         if output != self.output_root and not self.saving and self._confirm_discard():
             self.output_root = output
@@ -401,25 +644,49 @@ class MainWindow(QMainWindow):
         if not self.saving and self._confirm_discard():
             self._start_scan(path)
 
-    def _start_scan(self, path: Path) -> None:
-        root = path.expanduser().absolute()
-        output = self.output_root.expanduser().absolute() if self.output_root else root
+    def _switch_folder(self, root: Path, output: Path, recursive: bool) -> None:
+        if self.project is not None:
+            self.project.close()
+            self.project = None
+        self.project_changes.clear()
+        self.project_error = ""
+        self.project_info_changed = False
+        self.setWindowTitle("nekotagger")
         if self.folder is not None:
             self.folder.stopped.set()
-        self.folder = Folder(root, output, self.recursive.isChecked(), Event())
+        self.folder = Folder(root, output, recursive, Event())
         self.history.clear()
         self.preview_pending.clear()
+        self.preview_invalidated.clear()
         self.preview_unavailable.clear()
-        self.scanning = True
         self.batch = False
         self.notice = ""
         self.path_label.setText(f"{root}    →    {output}" if root != output else str(root))
         self.model.reset_rows([])
+        self._sync_zoom()
+
+    def _start_scan(self, path: Path) -> None:
+        root = path.expanduser().absolute()
+        output = self.output_root.expanduser().absolute() if self.output_root else root
+        self._switch_folder(root, output, self.recursive.isChecked())
+        assert self.folder is not None
+        self.scanning = True
         self.background.scan(self.folder)
         self._refresh_editor()
         self._refresh_status()
 
     def _confirm_discard(self) -> bool:
+        if self.project is not None:
+            self._poll(drain=True)
+            if self._checkpoint():
+                return True
+            answer = QMessageBox.question(
+                self, "作業ファイルに保存できません",
+                self.project_error + "\n保存できなかった変更を破棄しますか?",
+                QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            return answer == QMessageBox.StandardButton.Discard
         if not any(row.dirty for row in self.model.rows):
             return True
         answer = QMessageBox.question(
@@ -440,6 +707,9 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         if self.folder:
             self.folder.stopped.set()
+        if self.project:
+            self.project.close()
+            self.project = None
         self.background.close()
         super().closeEvent(event)
 
@@ -460,9 +730,13 @@ class MainWindow(QMainWindow):
             row.dismissed = frozenset()
             row.consensus_plan = None
             row.review_jpeg = None
+            row.task_settings = self.settings
+            row.review_tags = None
+            row.review_eligible = None
             task = ImageTask(index, row.request, row.job.source)
             if review_existing and row.draft:
                 row.review = "queued"
+                row.review_tags = row.draft
                 review_tasks.append((task, row.draft))
             else:
                 row.tagger = "queued"
@@ -491,24 +765,22 @@ class MainWindow(QMainWindow):
         if index is None or not self.folder or self.saving:
             return
         row = self.model.rows[index]
-        if (row.consensus_plan is None or row.review_jpeg is None or row.review != "failed"
-                or not self.settings.review_url):
+        if row.review != "failed" or not self.settings.review_url or row.file_error:
             return
         row.request += 1
         row.review = "queued"
         row.review_error = ""
-        settings = replace(self.settings, max_tags=row.consensus_max,
-                           keep_underscores=row.keep_underscores)
-        self.background.review_consensus(
-            self.folder, ImageTask(index, row.request, row.job.source),
-            row.consensus_plan, settings, row.review_jpeg,
+        row.task_settings = replace(
+            row.task_settings or self.settings, review_url=self.settings.review_url,
+            review_model=self.settings.review_model,
         )
+        self._resume_rows([index])
         self._rows_changed({index})
 
-    def _poll(self) -> None:
+    def _poll(self, *, drain: bool = False) -> None:
         changed: set[int] = set()
         preview_only: set[int] = set()
-        for _ in range(64):
+        for _ in count() if drain else range(64):
             try:
                 result = self.background.results.get_nowait()
             except Empty:
@@ -544,6 +816,8 @@ class MainWindow(QMainWindow):
         if self._focused() in preview_only:
             self._show_preview()
         self._request_previews()
+        if not self.project_error:
+            self._checkpoint()
 
     def _scan_done(self, result: ScanResult) -> None:
         self.scanning = False
@@ -592,6 +866,9 @@ class MainWindow(QMainWindow):
                 result.predictions, keep_underscores=result.settings.keep_underscores
             )
         row.review = "queued" if result.settings.review_url else "idle"
+        if result.settings.review_url:
+            row.review_tags = tuple(tag.name for tag in result.predictions)
+            row.review_eligible = result.eligible
 
     @staticmethod
     def _review_done(row: ImageRow, result: ReviewResult) -> None:
@@ -601,6 +878,7 @@ class MainWindow(QMainWindow):
             row.review = "running"
         else:
             row.review, row.proposals = "done", result.proposals
+            row.review_error = ""
 
     def _request_previews(self) -> None:
         if not self.folder or not self.filtered.rowCount() or len(self.preview_pending) >= 16:
@@ -630,6 +908,9 @@ class MainWindow(QMainWindow):
 
     def _preview_done(self, result: PreviewResult) -> None:
         self.preview_pending.discard(result.index)
+        if result.index in self.preview_invalidated:
+            self.preview_invalidated.remove(result.index)
+            return
         pixmap = QPixmap()
         if result.data is not None and pixmap.loadFromData(result.data):
             self.model.previews[result.index] = pixmap
@@ -658,22 +939,43 @@ class MainWindow(QMainWindow):
 
     def _zoom(self) -> None:
         index = self._focused()
-        if index is None or self.folder is None or self.zoom_dialog is not None:
+        if index is None or self.folder is None:
+            return
+        if self.zoom_dialog is not None:
+            if self.zoom_dialog.isMinimized():
+                self.zoom_dialog.showNormal()
+            self.zoom_dialog.raise_()
+            self.zoom_dialog.activateWindow()
             return
         row = self.model.rows[index]
         dialog = ImagePreviewDialog(row.name, self)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.zoom_request += 1
         self.zoom_dialog = dialog
-        cancelled = Event()
 
         def closed() -> None:
-            cancelled.set()
+            self.zoom_cancel.set()
+            self.zoom_source = None
             self.zoom_dialog = None
 
         dialog.finished.connect(closed)
-        self.background.full_image(self.folder, self.zoom_request, row.job.source, cancelled)
-        dialog.open()
+        dialog.show()
+        self._sync_zoom()
+
+    def _sync_zoom(self) -> None:
+        if self.zoom_dialog is None:
+            return
+        index = self._focused()
+        row = self.model.rows[index] if index is not None else None
+        source = row.job.source if row is not None else None
+        if source == self.zoom_source:
+            return
+        self.zoom_cancel.set()
+        self.zoom_cancel = Event()
+        self.zoom_source = source
+        self.zoom_request += 1
+        self.zoom_dialog.loading(row.name if row else None)
+        if self.folder is not None and source is not None:
+            self.background.full_image(self.folder, self.zoom_request, source, self.zoom_cancel)
 
     def _full_image_done(self, result: FullImageResult) -> None:
         dialog = self.zoom_dialog
@@ -725,9 +1027,12 @@ class MainWindow(QMainWindow):
         self._refresh_status()
 
     def _refresh_editor(self, *_: QModelIndex) -> None:
+        self._sync_zoom()
         index = self._focused()
         row = self.model.rows[index] if index is not None else None
         individual = row is not None and not self.batch
+        self.resolve_conflict.setVisible(bool(individual and row and row.external_conflict))
+        self.resolve_conflict.setEnabled(not self.saving)
         for widget in (self.preview, self.zoom, self.saved_label, self.saved_list):
             widget.setVisible(individual)
         self.edit_form.setVisible(self.batch or individual)
@@ -778,7 +1083,9 @@ class MainWindow(QMainWindow):
             self.use_predictions.setText(f"予測を反映…　{changes}")
         self.use_predictions.setVisible(differs and not row.file_error)
         self.use_predictions.setEnabled(not self.saving)
-        self.retry_review.setVisible(row.consensus_plan is not None and row.review == "failed")
+        self.retry_review.setVisible(row.review == "failed" and not row.file_error and (
+            row.consensus_plan is not None or row.review_tags is not None
+        ))
         self.retry_review.setEnabled(not self.saving and bool(self.settings.review_url))
         self.proposals.clear()
         for tag, reason in row.pending_proposals():
@@ -942,7 +1249,8 @@ class MainWindow(QMainWindow):
         if self.saving or self.folder is None:
             return
         tasks = [
-            SaveTask(index, row.job.target, row.draft, row.saved_bytes)
+            SaveTask(index, row.job.target, row.draft, row.saved_bytes,
+                     row.job.source if self.project else None, row.source_stamp)
             for index, row in enumerate(self.model.rows)
             if row.dirty and row.draft is not None
         ]
@@ -963,6 +1271,10 @@ class MainWindow(QMainWindow):
                 row.saved_tags = outcome.task.tags
             else:
                 failed += 1
+                if self.project and outcome.conflict:
+                    row.request += 1
+                    row.external_conflict = True
+                    row.file_error = outcome.error
         self.saving = False
         self.notice = f"{len(result.outcomes) - failed} 件保存"
         if failed:
@@ -971,6 +1283,8 @@ class MainWindow(QMainWindow):
         return {outcome.task.index for outcome in result.outcomes}
 
     def _rows_changed(self, indexes: set[int]) -> None:
+        if self.project is not None:
+            self.project_changes.update(indexes)
         self.model.changed(indexes)
         self._ensure_focus()
         if self.batch or self._focused() in indexes:
@@ -982,8 +1296,8 @@ class MainWindow(QMainWindow):
         selected = self.model.selected
         visible = self.filtered.rowCount()
         self.selection_count.setText(f"{visible} / {len(rows)} 件  ·  {len(selected)} 件選択")
-        tag_waiting = sum(row.tagger in PENDING for row in rows)
-        llm_waiting = sum(row.review in PENDING for row in rows)
+        tag_waiting = sum(row.tagger in PENDING and not row.file_error for row in rows)
+        llm_waiting = sum(row.review in PENDING and not row.file_error for row in rows)
         if self.scanning:
             self.progress.setText("画像を探しています…")
         else:
@@ -995,6 +1309,11 @@ class MainWindow(QMainWindow):
         dirty = sum(row.dirty for row in rows)
         text = "保存中…" if self.saving else f"未保存 {dirty} 件"
         self.status.setText(f"{text}    {self.notice}" if self.notice else text)
+        if self.project_error:
+            self.status.setText(f"作業ファイルの自動保存に失敗: {self.project_error}")
+        self.create_project_action.setEnabled(bool(rows) and not self.scanning and not self.saving)
+        self.open_project_action.setEnabled(not self.saving)
+        self.retry_checkpoint.setVisible(bool(self.project_error))
         self.batch_button.setText("個別編集" if self.batch else "一括編集")
         self.batch_button.setEnabled((self.batch or bool(selected)) and not self.saving)
         self.analyze_button.setEnabled(

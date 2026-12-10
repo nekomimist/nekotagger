@@ -12,7 +12,7 @@ from nekotagger import __version__
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nekotagger-gui", description="Open the desktop editor")
-    parser.add_argument("folder", nargs="?", type=Path)
+    parser.add_argument("folder", nargs="?", type=Path, help="image folder or .nekotagger project")
     parser.add_argument("-r", "--recursive", action="store_true")
     parser.add_argument("-o", "--output-dir", type=Path)
     parser.add_argument("--review-url", metavar="BASE_URL")
@@ -48,7 +48,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     window.show()
     if args.folder is not None:
-        window.open_folder(args.folder)
+        if args.folder.suffix.lower() == ".nekotagger" and not args.folder.is_dir():
+            window.open_project(args.folder)
+        else:
+            window.open_folder(args.folder)
     return app.exec()
 
 

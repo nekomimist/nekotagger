@@ -32,15 +32,24 @@ class ImageView(QGraphicsView):
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
 
     def set_image(self, pixmap: QPixmap) -> None:
+        manual = None if self._fit else self.transform()
         self._image_scene.clear()
         item = self._image_scene.addPixmap(pixmap)
         item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.setSceneRect(item.boundingRect())
         self.fit_image()
+        if manual is not None:
+            self._fit = False
+            self.setTransform(manual)
+            self.centerOn(item.boundingRect().center())
+            self._emit_zoom()
+
+    def clear_image(self) -> None:
+        self._image_scene.clear()
 
     def fit_image(self) -> None:
         bounds = self.sceneRect()
-        if bounds.isEmpty():
+        if not self._image_scene.items() or bounds.isEmpty():
             return
         self._fit = True
         self.resetTransform()
@@ -63,7 +72,7 @@ class ImageView(QGraphicsView):
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         delta = event.angleDelta().y() or event.pixelDelta().y()
-        if self.sceneRect().isEmpty() or not delta:
+        if not self._image_scene.items() or not delta:
             event.ignore()
             return
         current = self.transform().m11()
@@ -120,6 +129,14 @@ class ImagePreviewDialog(QDialog):
         self.actual_button.setEnabled(False)
         tools.addWidget(self.actual_button)
         layout.addWidget(self.view, 1)
+
+    def loading(self, title: str | None) -> None:
+        self.setWindowTitle(title or "画像プレビュー")
+        self.info.setText("元画像を読み込み中…" if title else "画像を選択してください")
+        self.view.clear_image()
+        self.zoom_label.clear()
+        self.fit_button.setEnabled(False)
+        self.actual_button.setEnabled(False)
 
     def show_image(self, size: tuple[int, int], pixels: bytes) -> None:
         width, height = size

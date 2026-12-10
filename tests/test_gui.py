@@ -358,6 +358,8 @@ def test_desktop_lists_expand_and_preview_zooms_original(
         image.save(tmp_path / "lake.jpg", exif=exif)
     tags = tuple(f"tag_{index}" for index in range(40))
     (tmp_path / "lake.txt").write_text(", ".join(tags) + "\n", encoding="utf-8")
+    Image.new("RGB", (640, 480), "orange").save(tmp_path / "sun.png")
+    (tmp_path / "sun.txt").write_text("sun\n", encoding="utf-8")
 
     app = QApplication.instance() or QApplication([])
     window = MainWindow()
@@ -425,6 +427,22 @@ def test_desktop_lists_expand_and_preview_zooms_original(
         QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=point - QPoint(0, 54))
         assert view.verticalScrollBar().value() > before
         dialog.fit_button.click()
+        assert view.transform().m11() == pytest.approx(fit_scale)
+        assert not dialog.isModal()
+        dialog.actual_button.click()
+        old_request = window.zoom_request
+        window.view.setCurrentIndex(window.filtered.index(1, 2))
+        assert dialog.windowTitle() == "sun.png" and not view.scene().items()
+        from nekotagger.gui_workers import FullImageResult
+
+        window._full_image_done(FullImageResult(window.folder, old_request, error="stale"))
+        assert "stale" not in dialog.info.text()
+        wait_for(dialog.actual_button.isEnabled)
+        assert window.saved_list.item(0).text() == "sun"
+        assert dialog.zoom_label.text() == "100%" and view.sceneRect().width() == 640
+        dialog.fit_button.click()
+        window.view.setCurrentIndex(window.filtered.index(0, 2))
+        wait_for(dialog.actual_button.isEnabled)
         assert view.transform().m11() == pytest.approx(fit_scale)
         dialog.close()
         assert window.zoom_dialog is None
