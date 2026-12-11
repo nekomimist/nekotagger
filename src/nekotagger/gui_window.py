@@ -10,8 +10,8 @@ from pathlib import Path
 from queue import Empty
 from threading import Event
 
-from PySide6.QtCore import QModelIndex, QSettings, QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QModelIndex, QSettings, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QKeySequence, QPixmap, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -118,8 +119,6 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self.setWindowTitle("nekotagger")
-        self.resize(1250, 760)
-        self.setMinimumSize(790, 530)
         self.settings = settings or AnalysisSettings()
         self.review_urls = {self.settings.review_url.rstrip("/")}
         self.settings_store = settings_store
@@ -143,8 +142,11 @@ class MainWindow(QMainWindow):
         self.batch = False
         self.notice = ""
 
-        central = QWidget(self)
-        self.setCentralWidget(central)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.setCentralWidget(scroll)
+        central = QWidget()
         layout = QVBoxLayout(central)
         layout.setContentsMargins(12, 10, 12, 8)
         layout.setSpacing(9)
@@ -351,6 +353,7 @@ class MainWindow(QMainWindow):
         footer = QHBoxLayout()
         layout.addLayout(footer)
         self.status = _plain_label()
+        self.status.setWordWrap(True)
         footer.addWidget(self.status, 1)
         self.undo_button = QPushButton("元に戻す")
         self.undo_button.clicked.connect(self._undo)
@@ -358,6 +361,7 @@ class MainWindow(QMainWindow):
         self.save_button = QPushButton("保存")
         self.save_button.clicked.connect(self._save)
         footer.addWidget(self.save_button)
+        scroll.setWidget(central)
         QShortcut(QKeySequence.StandardKey.Undo, self).activated.connect(self._undo)
         QShortcut(QKeySequence.StandardKey.Save, self).activated.connect(self._save)
         QShortcut(QKeySequence.StandardKey.Open, self).activated.connect(self._choose_folder)
@@ -373,6 +377,59 @@ class MainWindow(QMainWindow):
         self.timer.start()
         self._refresh_editor()
         self._refresh_status()
+        self._restore_window_size()
+
+    def _restore_window_size(self) -> None:
+        store = self.settings_store
+        saved = store.value("window/size") if store is not None else None
+        self._preferred_size = (
+            saved if isinstance(saved, QSize) and not saved.isEmpty() else QSize(1250, 760)
+        )
+        # Create the native window while hidden so Qt knows its monitor and frame margins.
+        self.winId()
+        handle = self.windowHandle()
+        work_area = handle.screen().availableGeometry()
+        available = work_area.marginsRemoved(handle.frameMargins()).size().expandedTo(QSize(1, 1))
+        self.setMinimumSize(self.minimumSizeHint().boundedTo(available))
+        self.resize(self._preferred_size.boundedTo(available))
+        self._auto_fitted_size = self.size() if self.size() != self._preferred_size else None
+
+        pos = handle.framePosition()
+        x = max(work_area.x(), min(pos.x(), work_area.x() + available.width() - self.width()))
+        y = max(work_area.y(), min(pos.y(), work_area.y() + available.height() - self.height()))
+        if x != pos.x() or y != pos.y():
+            self.move(x, y)
+        self._last_maximized = False
+        if store is not None and store.value("window/maximized", "false", type=str) == "true":
+            # A hidden QWidget defers its geometry changes. Give the native window
+            # the fitted normal bounds before the window manager records them.
+            handle.resize(self.size())
+            handle.setFramePosition(x, y)
+            self.setWindowState(Qt.WindowState.WindowMaximized)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        if (
+            self.isVisible() and not self.isMaximized() and not self.isMinimized()
+            and event.oldSize() == self._auto_fitted_size
+        ):
+            self._auto_fitted_size = None
+        super().resizeEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.WindowStateChange and not self.isMinimized():
+            self._last_maximized = self.isMaximized()
+        super().changeEvent(event)
+
+    def _save_window_size(self) -> None:
+        store = self.settings_store
+        if store is None:
+            return
+        size = self.normalGeometry().size()
+        if size.isEmpty() or size == self._auto_fitted_size:
+            size = self._preferred_size
+        store.setValue("window/size", size)
+        store.setValue("window/maximized", self._last_maximized)
+        store.sync()
 
     def _configure(self) -> None:
         dialog = SettingsDialog(self.settings, self)
@@ -702,6 +759,7 @@ class MainWindow(QMainWindow):
         if self.saving or not self._confirm_discard():
             event.ignore()
             return
+        self._save_window_size()
         if self.zoom_dialog is not None:
             self.zoom_dialog.reject()
         self.timer.stop()
