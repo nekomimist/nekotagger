@@ -165,7 +165,10 @@ class Project:
             focus=focus,
         )
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO project VALUES (1, ?)", (json.dumps(info),))
+            self.db.execute(
+                "INSERT OR REPLACE INTO project VALUES (1, ?)",
+                (json.dumps(info, default=_json_default),),
+            )
             for i in changed:
                 row = rows[i]
                 state = {k: getattr(row, k) for k in ROW_FIELDS}
@@ -201,7 +204,8 @@ class Project:
             ):
                 raise ValueError("画像または出力先が正しくありません。")
             raw = json.loads(state)
-            if not isinstance(raw, dict) or raw.keys() != ROW_FIELDS:
+            # Projects created before rendering-style support have no style state.
+            if not isinstance(raw, dict) or raw.keys() not in (ROW_FIELDS, ROW_FIELDS - {"style"}):
                 raise ValueError("画像の作業データを読み込めません。")
             decoded = {k: _decode(_hints(ImageRow)[k], v) for k, v in raw.items()}
             row = ImageRow(job, name, saved_bytes=saved, review_jpeg=jpeg, **decoded)

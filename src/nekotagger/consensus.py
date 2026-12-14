@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import io
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -24,6 +23,7 @@ from nekotagger.ratings import RATING_ALIASES, RatingResult, tally_ratings
 from nekotagger.tag_filters import normalize_tag_name
 from nekotagger.taggers.registry import create_tagger
 from nekotagger.vision_review import ReviewError, VisionReviewer, reviewable_tags
+from nekotagger.vision_review import review_jpeg as review_jpeg
 
 
 class TaggingMode(StrEnum):
@@ -173,14 +173,6 @@ class ConsensusEngine:
 class Observation:
     seen: tuple[str, ...]
     evidence: str
-
-
-def review_jpeg(image: Image.Image) -> bytes:
-    with image.convert("RGB") as pixels, io.BytesIO() as buf:
-        pixels.thumbnail((512, 512), Image.Resampling.LANCZOS)
-        pixels.info.clear()
-        pixels.save(buf, format="JPEG", quality=94, subsampling=0)
-        return buf.getvalue()
 
 
 def observe(

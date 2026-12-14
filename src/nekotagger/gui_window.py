@@ -44,14 +44,17 @@ from nekotagger.gui_consensus import ConsensusEditor, RatingEditor
 from nekotagger.gui_project import Project
 from nekotagger.gui_settings import SettingsDialog, save_inference_settings
 from nekotagger.gui_state import (
+    PENDING,
     EditOperation,
     ImageRow,
+    StyleReview,
     Tags,
     edit_tags,
     read_row,
     replace_rating,
     validate_tag,
 )
+from nekotagger.gui_style import StyleEditor
 from nekotagger.gui_table import (
     CHECK,
     FILE,
@@ -76,6 +79,7 @@ from nekotagger.gui_workers import (
     SaveResult,
     SaveTask,
     ScanResult,
+    StyleUpdate,
     TagResult,
 )
 from nekotagger.gui_zoom import ImagePreviewDialog
@@ -83,7 +87,6 @@ from nekotagger.inference import prediction_names
 from nekotagger.tag_filters import normalize_tag_name
 
 EDIT_ACTIONS: tuple[EditOperation, ...] = ("add", "remove", "rename")
-PENDING = {"queued", "running"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +94,8 @@ class Edit:
     index: int
     draft: Tags | None
     dismissed: frozenset[str]
-    request: int
+    proposals: dict[str, str] | None
+    skipped_style: StyleReview | None
 
 
 def _plain_label(text: str = "") -> QLabel:
@@ -201,7 +205,9 @@ class MainWindow(QMainWindow):
         action_bar.addStretch()
         self.filter_box = QComboBox()
         self.filter_box.setAccessibleName("ファイルの絞り込み")
-        self.filter_box.addItems(("すべての画像", "削除候補あり", "未保存", "処理エラー"))
+        self.filter_box.addItems((
+            "すべての画像", "削除候補あり", "未保存", "処理エラー", "描法の追加候補あり",
+        ))
         action_bar.addWidget(self.filter_box)
         self.batch_button = QPushButton("一括編集")
         self.batch_button.clicked.connect(self._toggle_batch)
@@ -214,6 +220,9 @@ class MainWindow(QMainWindow):
         analysis_menu = QMenu(self.analyze_button)
         self.review_action = analysis_menu.addAction(
             "現在のタグをLLMでレビュー", self._review_selected,
+        )
+        self.style_action = analysis_menu.addAction(
+            "描法タグをLLMで補完", self._style_selected,
         )
         self.analyze_button.setMenu(analysis_menu)
         self.analyze_button.clicked.connect(self._analyze_selected)
@@ -271,6 +280,10 @@ class MainWindow(QMainWindow):
         self.zoom = QPushButton("プレビューを拡大")
         self.zoom.clicked.connect(self._zoom)
         editor_layout.addWidget(self.zoom)
+        self.style_editor = StyleEditor()
+        self.style_editor.decide.connect(self._style_decision)
+        self.style_editor.retry.connect(self._retry_style)
+        editor_layout.addWidget(self.style_editor)
         self.saved_label = _plain_label("保存するタグ")
         editor_layout.addWidget(self.saved_label)
         self.saved_list = QListWidget()
@@ -563,6 +576,10 @@ class MainWindow(QMainWindow):
             row.task_settings.review_url.rstrip("/") for row in state.rows
             if row.task_settings and not PENDING.isdisjoint((row.tagger, row.review))
         )
+        destinations.update(
+            row.style.settings.review_url.rstrip("/") for row in state.rows
+            if row.style and row.checking_style
+        )
         unknown = destinations - self.review_urls - {""}
         if unknown:
             answer = QMessageBox.question(
@@ -602,7 +619,11 @@ class MainWindow(QMainWindow):
         drafts: dict[AnalysisSettings, list[tuple[ImageTask, Tags]]] = {}
         for i in indexes:
             row = self.model.rows[i]
-            if row.file_error or PENDING.isdisjoint((row.tagger, row.review)):
+            if row.file_error or not row.busy:
+                continue
+            if row.checking_style:
+                self._submit_style(i)
+            if PENDING.isdisjoint((row.tagger, row.review)):
                 continue
             settings = row.task_settings or self.settings
             task = ImageTask(i, row.request, row.job.source)
@@ -779,12 +800,12 @@ class MainWindow(QMainWindow):
         changed = set()
         for index in indexes:
             row = self.model.rows[index]
-            if (row.tagger in PENDING or row.review in PENDING or row.file_error
+            if (row.busy or row.file_error
                     or (review_existing and (not self.settings.review_url or not row.draft))):
                 continue
             row.request += 1
             row.review_error = ""
-            row.proposals.clear()
+            row.proposals = {}
             row.dismissed = frozenset()
             row.consensus_plan = None
             row.review_jpeg = None
@@ -818,12 +839,59 @@ class MainWindow(QMainWindow):
     def _review_selected(self) -> None:
         self._request_analysis(sorted(self.model.selected), review_existing=True)
 
+    def _submit_style(self, index: int) -> None:
+        row = self.model.rows[index]
+        assert self.folder and row.style
+        settings = row.style.settings
+        if not settings.can_check_style or settings.review_url.rstrip("/") not in self.review_urls:
+            row.style.stage = "failed"
+            row.style.error = "LLM接続先を確認してから再試行してください。"
+        else:
+            task = ImageTask(index, row.request, row.job.source)
+            self.background.check_style(self.folder, task, settings)
+        if self.project:
+            self.project_changes.add(index)
+
+    def _style_selected(self) -> None:
+        self._request_styles(sorted(self.model.selected))
+
+    def _retry_style(self) -> None:
+        index = self._focused()
+        if index is not None:
+            self._request_styles([index])
+
+    def _request_styles(self, indexes: list[int]) -> None:
+        if not self.folder or self.saving or not self.settings.can_check_style:
+            return
+        changed = set()
+        for index in indexes:
+            row = self.model.rows[index]
+            if row.busy or row.file_error or row.draft is None:
+                continue
+            row.request += 1
+            row.style = StyleReview(self.settings)
+            self._submit_style(index)
+            changed.add(index)
+        if changed:
+            self.notice = ""
+            self._rows_changed(changed)
+
+    def _style_decision(self, add: bool) -> None:
+        index = self._focused()
+        if index is None or self.saving:
+            return
+        row = self.model.rows[index]
+        if row.file_error or row.draft is None or not (tag := row.pending_style()):
+            return
+        tags = edit_tags(row.draft, "add", tag) if add else row.draft
+        self._commit_edits({index: tags}, dismiss_style=not add)
+
     def _retry_consensus(self) -> None:
         index = self._focused()
         if index is None or not self.folder or self.saving:
             return
         row = self.model.rows[index]
-        if row.review != "failed" or not self.settings.review_url or row.file_error:
+        if row.review != "failed" or not self.settings.review_url or row.file_error or row.busy:
             return
         row.request += 1
         row.review = "queued"
@@ -854,17 +922,33 @@ class MainWindow(QMainWindow):
                 self._full_image_done(result)
             elif isinstance(result, SaveResult):
                 changed.update(self._save_done(result))
-            elif isinstance(result, TagResult | ReviewResult | ConsensusUpdate):
+            elif isinstance(result, TagResult | ReviewResult | ConsensusUpdate | StyleUpdate):
                 index = result.task.index
                 row = self.model.rows[index]
                 if result.task.request != row.request:
                     continue
-                if isinstance(result, TagResult):
-                    self._tag_done(row, result)
-                elif isinstance(result, ConsensusUpdate):
-                    self._consensus_done(row, result)
-                else:
+                if isinstance(result, StyleUpdate):
+                    if row.style is None or not row.checking_style:
+                        continue
+                    if result.error:
+                        row.style.stage, row.style.error = "failed", result.error
+                    elif result.observation is None:
+                        row.style.stage = "running"
+                    else:
+                        row.finish_style(result.observation, saving=self.saving)
+                elif isinstance(result, ReviewResult):
                     self._review_done(row, result)
+                else:
+                    fresh = row.draft is None
+                    if isinstance(result, TagResult):
+                        self._tag_done(row, result)
+                        ready = result.predictions is not None
+                    else:
+                        self._consensus_done(row, result)
+                        ready = result.result is not None
+                    if ready and result.settings and result.settings.auto_style:
+                        row.style = StyleReview(result.settings, auto_add=fresh)
+                        self._submit_style(index)
                 changed.add(index)
         if changed:
             self._rows_changed(changed)
@@ -1067,14 +1151,10 @@ class MainWindow(QMainWindow):
             self.filtered.mapToSource(index).row()
             for index in self.view.selectionModel().selectedRows()
         }
-        update = selected ^ self.model.selected
         self.model.selected = selected
-        if update:
-            self.model.dataChanged.emit(
-                self.model.index(min(update), CHECK),
-                self.model.index(max(update), CHECK),
-                [Qt.ItemDataRole.CheckStateRole],
-            )
+        # Selection can change while the proxy is removing a filtered row. Emitting a
+        # source dataChanged here would re-enter the filter and remove that row twice.
+        self.view.viewport().update()
         self._refresh_status()
         if self.batch:
             self._refresh_editor()
@@ -1096,6 +1176,9 @@ class MainWindow(QMainWindow):
         self.edit_form.setVisible(self.batch or individual)
         self.use_predictions.hide()
         self.retry_review.hide()
+        self.style_editor.show_row(
+            row if individual else None, self.saving, self.settings.can_check_style,
+        )
         self.rating_editor.show_row(
             row if individual and row and self._uses_integrated_ratings(row) else None, self.saving,
         )
@@ -1144,7 +1227,9 @@ class MainWindow(QMainWindow):
         self.retry_review.setVisible(row.review == "failed" and not row.file_error and (
             row.consensus_plan is not None or row.review_tags is not None
         ))
-        self.retry_review.setEnabled(not self.saving and bool(self.settings.review_url))
+        self.retry_review.setEnabled(
+            not self.saving and not row.busy and bool(self.settings.review_url)
+        )
         self.proposals.clear()
         for tag, reason in row.pending_proposals():
             item = QListWidgetItem(tag)
@@ -1277,14 +1362,23 @@ class MainWindow(QMainWindow):
             if updated != row.draft:
                 self._commit_edits({index: updated})
 
-    def _commit_edits(self, plan: dict[int, Tags], *, dismiss: str = "") -> None:
+    def _commit_edits(
+        self, plan: dict[int, Tags], *, dismiss: str = "", dismiss_style: bool = False,
+    ) -> None:
         if not plan:
             return
         previous = []
         for index, tags in plan.items():
             row = self.model.rows[index]
-            previous.append(Edit(index, row.draft, row.dismissed, row.request))
+            # Each review can be rerun independently. Undo a dismissal only
+            # against the set of suggestions that was actually on screen.
+            previous.append(Edit(
+                index, row.draft, row.dismissed, row.proposals if dismiss else None,
+                row.style if dismiss_style else None,
+            ))
             row.draft = tags
+            if dismiss_style and row.style:
+                row.style.dismissed = True
             if dismiss:
                 row.dismissed = row.dismissed | {dismiss}
         self.history.append(previous)
@@ -1298,8 +1392,10 @@ class MainWindow(QMainWindow):
         for edit in previous:
             row = self.model.rows[edit.index]
             row.draft = edit.draft
-            if row.request == edit.request:
+            if row.proposals is edit.proposals:
                 row.dismissed = edit.dismissed
+            if row.style is not None and row.style is edit.skipped_style:
+                row.style.dismissed = False
         self.notice = "編集を元に戻しました。"
         self._rows_changed({edit.index for edit in previous})
 
@@ -1356,6 +1452,7 @@ class MainWindow(QMainWindow):
         self.selection_count.setText(f"{visible} / {len(rows)} 件  ·  {len(selected)} 件選択")
         tag_waiting = sum(row.tagger in PENDING and not row.file_error for row in rows)
         llm_waiting = sum(row.review in PENDING and not row.file_error for row in rows)
+        llm_waiting += sum(row.checking_style and not row.file_error for row in rows)
         if self.scanning:
             self.progress.setText("画像を探しています…")
         else:
@@ -1366,6 +1463,9 @@ class MainWindow(QMainWindow):
             )
         dirty = sum(row.dirty for row in rows)
         text = "保存中…" if self.saving else f"未保存 {dirty} 件"
+        style_count = sum(bool(row.pending_style()) for row in rows)
+        if style_count:
+            text += f"　描法の追加候補 {style_count} 件"
         self.status.setText(f"{text}    {self.notice}" if self.notice else text)
         if self.project_error:
             self.status.setText(f"作業ファイルの自動保存に失敗: {self.project_error}")
@@ -1376,11 +1476,15 @@ class MainWindow(QMainWindow):
         self.batch_button.setEnabled((self.batch or bool(selected)) and not self.saving)
         self.analyze_button.setEnabled(
             not self.saving
-            and any(PENDING.isdisjoint((rows[i].tagger, rows[i].review)) for i in selected)
+            and any(not rows[i].busy for i in selected)
         )
         self.save_button.setEnabled(bool(dirty) and not self.saving)
         self.review_action.setEnabled(bool(self.settings.review_url) and any(
-            rows[i].draft and PENDING.isdisjoint((rows[i].tagger, rows[i].review)) for i in selected
+            rows[i].draft and not rows[i].busy for i in selected
+        ))
+        self.style_action.setEnabled(self.settings.can_check_style and any(
+            rows[i].draft is not None and not rows[i].busy and not rows[i].file_error
+            for i in selected
         ))
         self.undo_button.setEnabled(bool(self.history) and not self.saving)
         self.open_button.setEnabled(not self.saving)

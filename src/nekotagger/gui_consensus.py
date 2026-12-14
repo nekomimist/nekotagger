@@ -145,6 +145,11 @@ class ConsensusEditor(QWidget):
             return
         if canonical_rating(item.text()):
             self.evidence.setText("ratingの根拠は「投票内訳」で確認できます。")
+        elif (
+            self.row.style and self.row.style.observation and self.row.style.tag
+            and normalize_tag_name(item.text()) == self.row.style.observation.style
+        ):
+            self.evidence.setText(f"描法の判定　{self.row.style.observation.evidence}")
         else:
             decision = self.row.consensus.decisions.get(normalize_tag_name(item.text()))
             self.evidence.setText(decision.explanation() if decision else "既存・手入力のタグ")

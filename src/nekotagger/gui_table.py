@@ -27,7 +27,7 @@ from nekotagger.gui_state import ImageRow
 
 CHECK, THUMBNAIL, FILE, TAGS, REVIEW = range(5)
 CHIPS_ROLE = int(Qt.ItemDataRole.UserRole) + 1
-HEADERS = ("", "画像", "ファイル名", "Tagger のタグ", "LLM の削除候補")
+HEADERS = ("", "画像", "ファイル名", "Tagger のタグ", "LLM の候補 (+追加 / -削除)")
 ROOT_INDEX = QModelIndex()
 
 
@@ -42,11 +42,15 @@ def row_status(row: ImageRow) -> str:
         return "Tagger エラー"
     if row.review == "failed":
         return "LLM確認未完了" if row.consensus_plan is not None else "LLM エラー"
+    if row.style and row.style.stage == "failed":
+        return "描法判定エラー"
     if row.tagger in {"queued", "running"}:
         return "Tagger 待ち / 処理中"
     if row.review in {"queued", "running"}:
         return "LLM 待ち" if row.review == "queued" else "LLM レビュー中"
-    if row.pending_proposals():
+    if row.checking_style:
+        return "描法判定中" if row.style and row.style.stage == "running" else "描法判定待ち"
+    if row.pending_style() or row.pending_proposals():
         return "候補の確認待ち"
     if row.dirty:
         return "未保存"
@@ -101,7 +105,8 @@ class ImageTableModel(QAbstractTableModel):
                 return "\n".join(
                     filter(
                         None,
-                        (row.name, row.tag_error, row.review_error, row.file_error, row.save_error),
+                        (row.name, row.tag_error, row.review_error, row.file_error, row.save_error,
+                         row.style.error if row.style else ""),
                     )
                 )
         if column == TAGS:
@@ -125,7 +130,9 @@ class ImageTableModel(QAbstractTableModel):
                     return "" if tags else "タグなし"
                 return "既存のタグファイル" if row.saved_tags is not None else "—"
         if column == REVIEW:
-            proposals = row.pending_proposals()
+            proposals = [(f"- {tag}", reason) for tag, reason in row.pending_proposals()]
+            if (tag := row.pending_style()) and row.style and row.style.observation:
+                proposals.insert(0, (f"+ {tag}", row.style.observation.evidence))
             if role == CHIPS_ROLE:
                 return [tag for tag, _ in proposals]
             if role == Qt.ItemDataRole.ToolTipRole and proposals:
@@ -133,10 +140,14 @@ class ImageTableModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.AccessibleTextRole and proposals:
                 return ", ".join(tag for tag, _ in proposals)
             if role == Qt.ItemDataRole.DisplayRole:
-                if row.consensus is not None and not proposals and row.review == "done":
+                if proposals:
+                    return ""
+                if row.style and row.style.stage == "failed":
+                    return "描法判定失敗"
+                if row.consensus is not None and row.review == "done":
                     return "—"
                 if row.review == "done":
-                    return "" if proposals else "未確認の候補なし"
+                    return "未確認の候補なし"
                 if row.review == "running":
                     return "レビュー中"
                 if row.review == "queued":
@@ -169,7 +180,10 @@ class ImageFilter(QSortFilterProxyModel):
         if self.mode == 2:
             return row.dirty
         if self.mode == 3:
-            return bool(row.file_error or row.tag_error or row.review_error or row.save_error)
+            return bool(row.file_error or row.tag_error or row.review_error or row.save_error
+                        or (row.style and row.style.error))
+        if self.mode == 4:
+            return bool(row.pending_style())
         return True
 
 

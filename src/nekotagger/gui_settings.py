@@ -11,16 +11,22 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QScrollArea,
     QSpinBox,
+    QVBoxLayout,
     QWidget,
 )
 
 from nekotagger.consensus import TaggingMode
 from nekotagger.errors import InputError
 from nekotagger.gui_workers import AnalysisSettings
+from nekotagger.rendering import STYLE_TAGS, StyleMode
 from nekotagger.vision_review import VisionReviewer
 
 MODELS = {
@@ -86,6 +92,13 @@ def load_inference_settings(store: QSettings) -> AnalysisSettings:
         mode = defaults.mode
     if mode == TaggingMode.CONSENSUS and not url:
         mode = defaults.mode
+    try:
+        style_mode = StyleMode(read("style_mode"))
+    except ValueError:
+        style_mode = defaults.style_mode
+    style_tags = defaults.style_tags
+    if store.contains("inference/style_tags"):
+        style_tags = style_tags.intersection(read("style_tags").split(","))
     return AnalysisSettings(
         tagger=tagger,
         variant=variant,
@@ -96,6 +109,11 @@ def load_inference_settings(store: QSettings) -> AnalysisSettings:
         review_url=url,
         review_model=model,
         mode=mode,
+        auto_style=bool(
+            url and style_tags and store.value("inference/auto_style", False, type=bool)
+        ),
+        style_mode=style_mode,
+        style_tags=style_tags,
     )
 
 
@@ -110,6 +128,9 @@ def save_inference_settings(store: QSettings, settings: AnalysisSettings) -> boo
         "keep_underscores": settings.keep_underscores,
         "review_url": settings.review_url,
         "review_model": settings.review_model,
+        "auto_style": settings.auto_style,
+        "style_mode": settings.style_mode.value,
+        "style_tags": ",".join(sorted(settings.style_tags)),
     }
     for name, value in values.items():
         key = f"inference/{name}"
@@ -127,7 +148,14 @@ class SettingsDialog(QDialog):
         self.settings = settings
         self.setWindowTitle("推論設定")
         self.setMinimumWidth(440)
-        form = QFormLayout(self)
+        layout = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        form = QFormLayout(body)
+        form.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(scroll)
         self.mode = QComboBox(self)
         for mode_label, mode in (
             ("3モデル統合 + Vision LLM (推奨)", TaggingMode.CONSENSUS),
@@ -152,12 +180,12 @@ class SettingsDialog(QDialog):
         self.maximum.setRange(-1, MAX_TAGS)
         self.maximum.setSpecialValueText("モデル既定")
         self.maximum.setValue(-1 if settings.max_tags is None else settings.max_tags)
-        self.underscores = QCheckBox("Tagger のタグを保存する際に _ を残す", self)
+        self.underscores = QCheckBox("予測・補完したタグの _ を残す", self)
         self.underscores.setChecked(settings.keep_underscores)
         self.url = QLineEdit(settings.review_url, self)
         self.url.setPlaceholderText("http://localhost:1234/v1")
         self.review_model = QLineEdit(settings.review_model, self)
-        label = QLabel("URL とモデル名を指定すると、レビュー先に画像とタグを送信します。", self)
+        label = QLabel("レビューでは画像と対象タグを、描法の補完では画像を送信します。", self)
         label.setWordWrap(True)
         form.addRow("タグ付け方式", self.mode)
         form.addRow("Tagger", self.model)
@@ -168,6 +196,30 @@ class SettingsDialog(QDialog):
         form.addRow("LLM の API URL", self.url)
         form.addRow("LLM モデル名", self.review_model)
         form.addRow(label)
+        style_group = QGroupBox("描法タグの補完", self)
+        grid = QGridLayout(style_group)
+        self.auto_style = QCheckBox("タグ付け時に Vision LLM で自動補完する")
+        self.auto_style.setChecked(settings.auto_style)
+        grid.addWidget(self.auto_style, 0, 0, 1, 2)
+        self.style_mode = QComboBox()
+        self.style_mode.addItem("明確な特徴のみ", StyleMode.SELECTIVE.value)
+        self.style_mode.addItem("広めに拾う", StyleMode.PRIORITY.value)
+        self.style_mode.setCurrentIndex(self.style_mode.findData(settings.style_mode.value))
+        self.style_mode.setAccessibleName("描法の判定基準")
+        grid.addWidget(QLabel("判定基準"), 1, 0)
+        grid.addWidget(self.style_mode, 1, 1)
+        self.style_tags = {}
+        for i, tag in enumerate(STYLE_TAGS):
+            check = QCheckBox(tag)
+            check.setChecked(tag in settings.style_tags)
+            self.style_tags[tag] = check
+            grid.addWidget(check, 2 + i // 2, i % 2)
+        help_text = QLabel(
+            "手動補完でも同じ基準と対象タグを使います。1枚につき最大1タグです。"
+        )
+        help_text.setWordWrap(True)
+        grid.addWidget(help_text, grid.rowCount(), 0, 1, 2)
+        form.addRow(style_group)
         self.mode.currentIndexChanged.connect(self._update_mode)
         self._update_mode()
         buttons = QDialogButtonBox(
@@ -176,7 +228,12 @@ class SettingsDialog(QDialog):
         )
         buttons.accepted.connect(self._apply)
         buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
+        scroll.setWidget(body)
+        layout.addWidget(buttons)
+        # Keep OK/Cancel accessible even if the form needs vertical scrolling.
+        width = max(self.minimumWidth(), body.minimumSizeHint().width() + 44)
+        height = min(body.sizeHint().height() + 60, self.screen().availableSize().height() - 60)
+        self.resize(width, height)
 
     def _update_mode(self) -> None:
         single = self.mode.currentData() == TaggingMode.SINGLE
@@ -196,6 +253,11 @@ class SettingsDialog(QDialog):
             _check_review_settings(url, model)
             if mode == TaggingMode.CONSENSUS and not url:
                 raise InputError("3モデル統合にはLLMのAPI URLとモデル名を指定してください。")
+            if self.auto_style.isChecked() and not url:
+                raise InputError("描法の自動補完にはLLMのAPI URLとモデル名を指定してください。")
+            enabled = frozenset(t for t, check in self.style_tags.items() if check.isChecked())
+            if self.auto_style.isChecked() and not enabled:
+                raise InputError("補完する描法タグを1つ以上選んでください。")
         except (InputError, ValueError) as error:
             QMessageBox.warning(self, "推論設定", str(error) or "しきい値は 0〜1 の数値です。")
             return
@@ -211,5 +273,8 @@ class SettingsDialog(QDialog):
             url,
             model,
             mode,
+            auto_style=self.auto_style.isChecked(),
+            style_mode=StyleMode(self.style_mode.currentData()),
+            style_tags=enabled,
         )
         self.accept()

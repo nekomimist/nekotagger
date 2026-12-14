@@ -78,6 +78,14 @@ def reviewable_saved_tags(
     ).excluded_tags
 
 
+def review_jpeg(image: Image.Image, *, long_edge: int = 512) -> bytes:
+    with image.convert("RGB") as pixels, io.BytesIO() as buf:
+        pixels.thumbnail((long_edge, long_edge), Image.Resampling.LANCZOS)
+        pixels.info.clear()
+        pixels.save(buf, format="JPEG", quality=94, subsampling=0)
+        return buf.getvalue()
+
+
 def _image_url(image: Image.Image) -> str:
     alpha = "A" in image.getbands() or "transparency" in image.info
     with image.convert("RGBA" if alpha else "RGB") as pixels, io.BytesIO() as buf:

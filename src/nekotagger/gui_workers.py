@@ -28,6 +28,7 @@ from nekotagger.gui_state import ImageRow, Tags, read_row, save_tags, source_sta
 from nekotagger.images import discover_images, load_image
 from nekotagger.inference import default_batch_size, predict_batch
 from nekotagger.output import stable_output_jobs
+from nekotagger.rendering import StyleObservation, observe_style
 from nekotagger.tag_filters import PredictionFilter, normalize_tag_name
 from nekotagger.taggers.registry import create_tagger
 from nekotagger.types import Tagger, TagPrediction
@@ -71,6 +72,14 @@ class ReviewResult:
     folder: Folder
     task: ImageTask
     proposals: dict[str, str] | None = None
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class StyleUpdate:
+    folder: Folder
+    task: ImageTask
+    observation: StyleObservation | None = None
     error: str = ""
 
 
@@ -127,7 +136,7 @@ class SaveResult:
 
 Result = (
     ScanResult | TagResult | ReviewResult | ConsensusUpdate | PreviewResult
-    | FullImageResult | SaveResult
+    | FullImageResult | SaveResult | StyleUpdate
 )
 
 
@@ -272,6 +281,21 @@ class Background:
         eligible: frozenset[str],
     ) -> None:
         self._review.submit(partial(self._run_review, folder, task, tags, settings, eligible))
+
+    def check_style(self, folder: Folder, task: ImageTask, settings: AnalysisSettings) -> None:
+        self._review.submit(partial(self._check_style, folder, task, settings))
+
+    def _check_style(self, folder: Folder, task: ImageTask, settings: AnalysisSettings) -> None:
+        if folder.stopped.is_set():
+            return
+        self.results.put(StyleUpdate(folder, task))
+        try:
+            reviewer = self._get_reviewer(settings)
+            with load_image(task.source) as image:
+                observation = observe_style(reviewer, image, settings.style_mode)
+            self.results.put(StyleUpdate(folder, task, observation))
+        except Exception as error:
+            self.results.put(StyleUpdate(folder, task, error=str(error)))
 
     def _analyze_consensus(
         self, folder: Folder, tasks: list[ImageTask], settings: AnalysisSettings,
