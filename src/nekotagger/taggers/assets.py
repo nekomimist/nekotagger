@@ -12,10 +12,14 @@ from huggingface_hub.errors import LocalEntryNotFoundError
 from nekotagger.errors import ModelError
 
 
+def cached_model_file(repo: str, revision: str, filename: str) -> Path:
+    return Path(hf_hub_download(repo, filename, revision=revision, local_files_only=True))
+
+
 def model_file(repo: str, revision: str, filename: str) -> Path:
     try:
         try:
-            return Path(hf_hub_download(repo, filename, revision=revision, local_files_only=True))
+            return cached_model_file(repo, revision, filename)
         except LocalEntryNotFoundError:
             return Path(hf_hub_download(repo, filename, revision=revision))
     except Exception as error:

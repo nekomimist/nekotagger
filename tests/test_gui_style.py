@@ -198,10 +198,13 @@ def test_automatic_style_is_independent_of_votes(window, tmp_path, monkeypatch, 
             return [[TagPrediction("sky", 0.95)]]
 
     class FakeEngine:
+        models = ()
+
         def __init__(self, device, vision):
             assert vision == (mode == TaggingMode.CONSENSUS)
 
-        def prepare(self, images):
+        def prepare(self, images, excluded):
+            assert not excluded
             votes = {"sky": [Vote(model, 0.95, 0.5, True) for model in MODELS]}
             return [make_plan(votes, vision=mode == TaggingMode.CONSENSUS)]
 

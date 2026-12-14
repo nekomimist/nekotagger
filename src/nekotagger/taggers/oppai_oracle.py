@@ -19,11 +19,15 @@ from huggingface_hub import hf_hub_download
 from PIL import Image
 
 from nekotagger.errors import InputError, ModelError
+from nekotagger.taggers.assets import cached_model_file
 from nekotagger.taggers.onnx_runtime import create_session
 from nekotagger.types import TagPrediction
 
 MODEL_REPO = "Grio43/OppaiOracle"
 MODEL_REVISION = "96992fa30568c386e9fe7c8a1a68f798a3202c09"
+# V1's config has a stale hash. For offline previews, pin the embedded vocabulary
+# hash from this revision so we can still validate the file without opening ONNX.
+V1_VOCAB_SHA256 = "ad3c33d3b760bd0d15bd4631f441d47fcb136c7a6e53473b5588d760907b0316"
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +256,16 @@ class OppaiOracleTagger:
     @property
     def vocabulary(self) -> Sequence[str]:
         return self._tag_names
+
+    def load_cached_vocabulary(self) -> None:
+        def cached(name: str) -> Path:
+            filename = f"{self._spec.subdirectory}/{name}"
+            return cached_model_file(MODEL_REPO, MODEL_REVISION, filename)
+
+        config = _read_json(cached("config.json"))
+        if self._spec.name == "v1":
+            config["vocab_sha256"] = V1_VOCAB_SHA256
+        self._tag_names, self._skipped_indices = _load_vocabulary(cached("vocabulary.json"), config)
 
     def load(self) -> None:
         if self._session is not None:

@@ -12,8 +12,9 @@ from PIL import Image
 from tqdm import tqdm
 
 from nekotagger import __version__
-from nekotagger.consensus import MODELS, ConsensusEngine, ReviewPlan, TaggingMode, finish
+from nekotagger.consensus import ConsensusEngine, ReviewPlan, TaggingMode, finish
 from nekotagger.errors import InputError, ModelError, NekoTaggerError
+from nekotagger.exclusions import build_prediction_filter
 from nekotagger.images import discover_images, load_image
 from nekotagger.inference import default_batch_size, predict_batch, prediction_names
 from nekotagger.output import (
@@ -22,22 +23,9 @@ from nekotagger.output import (
     plan_output_jobs,
     write_text_atomic,
 )
-from nekotagger.ratings import RATING_ALIASES
-from nekotagger.tag_filters import (
-    NAMED_CATEGORIES,
-    PredictionFilter,
-    TagCategory,
-    load_excluded_tags,
-    normalize_tag_name,
-)
-from nekotagger.tag_metadata import lookup_category_exclusions
+from nekotagger.tag_filters import PredictionFilter, TagCategory, load_excluded_tags
 from nekotagger.taggers.registry import create_tagger, tagger_names
-from nekotagger.types import (
-    CategoryProvider,
-    Tagger,
-    TagPrediction,
-    VocabularyProvider,
-)
+from nekotagger.types import Tagger, TagPrediction
 from nekotagger.vision_review import ReviewError, VisionReviewer, reviewable_tags
 
 T = TypeVar("T")
@@ -220,96 +208,17 @@ def _format_predictions(
 
 def _build_prediction_filter(
     args: argparse.Namespace,
-    tagger: Tagger,
+    models: Sequence[Tagger],
     max_tags: int | None,
 ) -> PredictionFilter:
-    excluded_tags = set(
-        load_excluded_tags(args.exclude_tag, args.exclude_tags_file)
-    )
-    vocabulary = (
-        tagger.vocabulary
-        if isinstance(tagger, VocabularyProvider)
-        else None
-    )
-    categories = {
-        TagCategory(category_name)
-        for category_name in args.exclude_category
-    }
-    native = tagger if isinstance(tagger, CategoryProvider) and args.tag_metadata is None else None
-    excluded_ratings = {RATING_ALIASES[t] for t in excluded_tags if t in RATING_ALIASES}
-    if TagCategory.RATING in categories:
-        excluded_tags.update(RATING_ALIASES)
-        # OppaiOracle's external dictionary omits its four native rating labels.
-        if tagger.name in MODELS and native is None and args.tag_metadata is None:
-            categories.remove(TagCategory.RATING)
-    else:
-        excluded_tags.update(
-            t for t, rating in RATING_ALIASES.items() if rating in excluded_ratings
-        )
-    if args.exclude_named:
-        if native is None:
-            categories.update(NAMED_CATEGORIES)
-        else:
-            categories.update(
-                category
-                for category in NAMED_CATEGORIES | {TagCategory.STYLE}
-                if category.value in native.category_names
-            )
-    if categories:
-        if vocabulary is None:
-            raise InputError(
-                f"tagger {args.tagger} does not expose a vocabulary "
-                "required for category filtering"
-            )
-        category_text = ", ".join(
-            category.value for category in sorted(categories, key=lambda item: item.value)
-        )
-        if native is not None:
-            requested = {category.value for category in categories}
-            unsupported = requested - set(native.category_names)
-            if unsupported:
-                unsupported_text = ", ".join(sorted(unsupported))
-                if args.mode == TaggingMode.SINGLE:
-                    raise InputError(
-                        f"tagger {tagger.name} does not support category: {unsupported_text}"
-                    )
-                requested -= unsupported
-            native_tags = {
-                normalize_tag_name(tag)
-                for tag in native.tags_in_categories(requested)
-            }
-            excluded_tags.update(native_tags)
-            print(
-                f"Using model-native tag categories; excluding {len(native_tags)} "
-                f"tag(s) in categories: {category_text}",
-                file=sys.stderr,
-            )
-        else:
-            lookup = lookup_category_exclusions(
-                vocabulary,
-                categories,
-                metadata_path=args.tag_metadata,
-            )
-            excluded_tags.update(lookup.excluded_tags)
-            print(
-                f"Tag metadata matched {lookup.matched_count}/{lookup.vocabulary_count} "
-                f"vocabulary tags; {lookup.unknown_count} unknown tag(s) will be kept.",
-                file=sys.stderr,
-            )
-            print(
-                f"Excluding {len(lookup.excluded_tags)} tag(s) in categories: "
-                f"{category_text}",
-                file=sys.stderr,
-            )
-    if vocabulary is not None:
-        normalized_vocabulary = {
-            normalize_tag_name(tag_name)
-            for tag_name in vocabulary
-        }
-        excluded_tags.intersection_update(normalized_vocabulary)
-    return PredictionFilter(
-        excluded_tags=frozenset(excluded_tags),
+    return build_prediction_filter(
+        models,
+        categories=frozenset(TagCategory(c) for c in args.exclude_category),
+        tags=load_excluded_tags(args.exclude_tag, args.exclude_tags_file),
+        named=args.exclude_named,
         max_tags=max_tags,
+        metadata_path=args.tag_metadata,
+        report=lambda message: print(message, file=sys.stderr),
     )
 
 
@@ -333,7 +242,7 @@ def _load_tagger(
         f"Using {tagger.name} on {tagger.active_device}",
         file=sys.stderr,
     )
-    prediction_filter = _build_prediction_filter(args, tagger, max_tags)
+    prediction_filter = _build_prediction_filter(args, [tagger], max_tags)
     return tagger, prediction_filter, int(batch_size)
 
 
@@ -358,11 +267,7 @@ class _Pipeline:
             if vision:
                 self.reviewer = VisionReviewer(args.review_url, args.review_model, ())
             self.engine = ConsensusEngine(args.device, vision=vision, metadata=args.tag_metadata)
-            excluded = frozenset().union(*(
-                _build_prediction_filter(args, model, None).excluded_tags
-                for model in self.engine.models
-            ))
-            self.filter = PredictionFilter(excluded, args.max_tags)
+            self.filter = _build_prediction_filter(args, self.engine.models, args.max_tags)
             self.batch_size = args.batch_size or 1
 
     def prepare(self, images: Sequence[Image.Image]) -> Sequence[ReviewPlan | list[TagPrediction]]:

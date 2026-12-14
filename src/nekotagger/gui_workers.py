@@ -23,6 +23,7 @@ from nekotagger.consensus import (
     review_jpeg,
 )
 from nekotagger.errors import ConflictError, ModelError
+from nekotagger.exclusions import MODEL_CATEGORIES, build_prediction_filter
 from nekotagger.gui_state import AnalysisSettings as AnalysisSettings
 from nekotagger.gui_state import ImageRow, Tags, read_row, save_tags, source_stamp
 from nekotagger.images import discover_images, load_image
@@ -240,14 +241,19 @@ class Background:
         self._ensemble = None
         try:
             tagger = self._load_tagger(settings)
+            maximum = tagger.default_max_tags if settings.max_tags is None else settings.max_tags
+            prediction_filter = build_prediction_filter(
+                [tagger],
+                categories=settings.excluded_categories & MODEL_CATEGORIES[settings.tagger],
+                tags=settings.excluded_tags,
+                max_tags=maximum or None,
+            )
         except Exception as error:
             for task in tasks:
                 if folder.stopped.is_set():
                     return
                 self.results.put(TagResult(folder, task, error=str(error)))
             return
-        maximum = tagger.default_max_tags if settings.max_tags is None else settings.max_tags
-        prediction_filter = PredictionFilter(frozenset(), maximum or None)
         size = default_batch_size(tagger)
         review_error = ""
         for offset in range(0, len(tasks), size):
@@ -302,23 +308,28 @@ class Background:
     ) -> None:
         self._tagger = None
         key = (settings.mode, settings.device)
-        if self._ensemble is None or key != self._ensemble_key:
-            self._ensemble = None
-            try:
+        try:
+            if self._ensemble is None or key != self._ensemble_key:
+                self._ensemble = None
                 self._ensemble = ConsensusEngine(
                     settings.device, vision=settings.mode == TaggingMode.CONSENSUS,
                 )
                 self._ensemble_key = key
-            except Exception as error:
-                for task in tasks:
-                    self.results.put(TagResult(folder, task, error=str(error)))
-                return
+            prediction_filter = build_prediction_filter(
+                self._ensemble.models,
+                categories=settings.excluded_categories,
+                tags=settings.excluded_tags,
+            )
+        except Exception as error:
+            for task in tasks:
+                self.results.put(TagResult(folder, task, error=str(error)))
+            return
         for task in tasks:
             if folder.stopped.is_set():
                 return
             try:
                 with load_image(task.source) as image:
-                    plan, = self._ensemble.prepare([image])
+                    plan, = self._ensemble.prepare([image], prediction_filter.excluded_tags)
                     jpeg = review_jpeg(image) if plan.routed else None
                 if jpeg is not None:
                     self.results.put(ConsensusUpdate(folder, task, plan, settings, jpeg=jpeg))

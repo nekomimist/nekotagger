@@ -35,17 +35,22 @@ class CategoryLookup:
         return self.vocabulary_count - self.matched_count
 
 
+def cached_metadata_path() -> Path:
+    """Look up the pinned dictionary without starting a download."""
+    return Path(
+        hf_hub_download(
+            repo_id=METADATA_REPO,
+            repo_type="dataset",
+            filename=METADATA_FILENAME,
+            revision=METADATA_REVISION,
+            local_files_only=True,
+        )
+    )
+
+
 def _download_metadata() -> Path:
     try:
-        return Path(
-            hf_hub_download(
-                repo_id=METADATA_REPO,
-                repo_type="dataset",
-                filename=METADATA_FILENAME,
-                revision=METADATA_REVISION,
-                local_files_only=True,
-            )
-        )
+        return cached_metadata_path()
     except LocalEntryNotFoundError:
         try:
             return Path(

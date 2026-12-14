@@ -53,6 +53,13 @@ class VocabularyProvider(Protocol):
 
 
 @runtime_checkable
+class CachedVocabularyProvider(VocabularyProvider, Protocol):
+    """Optional support for offline previews without initializing inference."""
+
+    def load_cached_vocabulary(self) -> None: ...
+
+
+@runtime_checkable
 class CategoryProvider(Protocol):
     """Optional model-native tag category capability."""
 

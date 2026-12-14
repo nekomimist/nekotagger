@@ -23,6 +23,7 @@ from nekotagger.gui_workers import (
     TagResult,
 )
 from nekotagger.output import OutputJob
+from nekotagger.tag_filters import TagCategory
 from nekotagger.types import TagPrediction
 
 
@@ -69,6 +70,8 @@ def test_project_restores_three_completed_and_resumes_only_seven(
         review_url="http://localhost/v1",
         review_model="test",
         keep_underscores=True,
+        excluded_categories=frozenset({TagCategory.ARTIST, TagCategory.STYLE}),
+        excluded_tags=frozenset({"watermark"}),
     )
     submitted = []
     resumed = []
@@ -114,6 +117,8 @@ def test_project_restores_three_completed_and_resumes_only_seven(
     window = MainWindow(settings=replace(settings, review_model="other-model"))
     try:
         window.open_project(path)
+        assert window.settings == settings
+        assert window.model.rows[5].task_settings == settings
         assert window._focused() == 4
         assert not submitted
         assert [task.index for _, task, *_ in resumed] == list(range(3, 10))

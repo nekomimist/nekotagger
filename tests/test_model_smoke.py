@@ -16,6 +16,9 @@ def test_real_model_smoke(variant: str) -> None:
     device = os.environ.get("NEKOTAGGER_TEST_DEVICE", "cpu")
     tagger = OppaiOracleTagger(variant=variant, device=device)
     tagger.load()
+    preview = OppaiOracleTagger(variant=variant)
+    preview.load_cached_vocabulary()
+    assert preview.vocabulary == tagger.vocabulary
     image = Image.new("RGB", (512, 384), (160, 120, 180))
     predictions = tagger.predict_batch([image], threshold=0.0, max_tags=3)
     assert len(predictions) == 1
@@ -32,6 +35,9 @@ def test_real_camie_v2_model_smoke() -> None:
     device = os.environ.get("NEKOTAGGER_TEST_DEVICE", "cpu")
     tagger = CamieV2Tagger(device=device)
     tagger.load()
+    preview = CamieV2Tagger()
+    preview.load_cached_vocabulary()
+    assert preview.vocabulary == tagger.vocabulary
     image = Image.new("RGB", (512, 384), (160, 120, 180))
     predictions = tagger.predict_batch([image], threshold=0.0, max_tags=3)
     assert len(predictions) == 1
@@ -45,6 +51,9 @@ def test_real_pixai_v1_model_smoke() -> None:
     tagger = PixAITagger(device=device)
     images = [Image.new("RGB", (64, 21), "red"), Image.new("RGBA", (12, 32))]
     predictions = tagger.predict_batch(images, threshold=None, max_tags=3)
+    preview = PixAITagger()
+    preview.load_cached_vocabulary()
+    assert preview.vocabulary == tagger.vocabulary
     assert len(tagger.vocabulary) == 30_877
     assert "rating:g" in tagger.tags_in_categories({"rating"})
     assert len(predictions) == len(images)

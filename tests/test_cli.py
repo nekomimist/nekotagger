@@ -9,6 +9,7 @@ import pytest
 from PIL import Image
 
 import nekotagger.cli
+import nekotagger.exclusions
 from nekotagger.cli import main
 from nekotagger.tag_filters import NAMED_CATEGORIES, TagCategory
 from nekotagger.tag_metadata import CategoryLookup
@@ -135,7 +136,7 @@ def test_category_exclusion_uses_metadata(
             source_path=metadata,
         )
 
-    monkeypatch.setattr(nekotagger.cli, "lookup_category_exclusions", lookup)
+    monkeypatch.setattr(nekotagger.exclusions, "lookup_category_exclusions", lookup)
     assert main(
         [
             str(image),
@@ -172,7 +173,7 @@ def test_exclude_named_expands_all_named_categories(
             source_path=tmp_path / "cached.parquet",
         )
 
-    monkeypatch.setattr(nekotagger.cli, "lookup_category_exclusions", lookup)
+    monkeypatch.setattr(nekotagger.exclusions, "lookup_category_exclusions", lookup)
     assert main([str(image), "--exclude-named"]) == 0
 
 
@@ -211,7 +212,7 @@ def test_model_native_categories_do_not_load_external_metadata(
 
     monkeypatch.setattr(nekotagger.cli, "create_tagger", factory)
     monkeypatch.setattr(
-        nekotagger.cli,
+        nekotagger.exclusions,
         "lookup_category_exclusions",
         unexpected_lookup,
     )

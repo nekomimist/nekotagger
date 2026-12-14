@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QLabel,
+    QLayout,
     QLineEdit,
     QMessageBox,
     QScrollArea,
@@ -25,8 +26,10 @@ from PySide6.QtWidgets import (
 
 from nekotagger.consensus import TaggingMode
 from nekotagger.errors import InputError
+from nekotagger.gui_exclusions import ExclusionBox, parse_excluded_tags
 from nekotagger.gui_workers import AnalysisSettings
 from nekotagger.rendering import STYLE_TAGS, StyleMode
+from nekotagger.tag_filters import TagCategory
 from nekotagger.vision_review import VisionReviewer
 
 MODELS = {
@@ -99,6 +102,7 @@ def load_inference_settings(store: QSettings) -> AnalysisSettings:
     style_tags = defaults.style_tags
     if store.contains("inference/style_tags"):
         style_tags = style_tags.intersection(read("style_tags").split(","))
+    categories = read("excluded_categories").split(",")
     return AnalysisSettings(
         tagger=tagger,
         variant=variant,
@@ -114,6 +118,8 @@ def load_inference_settings(store: QSettings) -> AnalysisSettings:
         ),
         style_mode=style_mode,
         style_tags=style_tags,
+        excluded_categories=frozenset(c for c in TagCategory if c.value in categories),
+        excluded_tags=parse_excluded_tags(read("excluded_tags")),
     )
 
 
@@ -131,6 +137,8 @@ def save_inference_settings(store: QSettings, settings: AnalysisSettings) -> boo
         "auto_style": settings.auto_style,
         "style_mode": settings.style_mode.value,
         "style_tags": ",".join(sorted(settings.style_tags)),
+        "excluded_categories": ",".join(sorted(c.value for c in settings.excluded_categories)),
+        "excluded_tags": ",".join(sorted(settings.excluded_tags)),
     }
     for name, value in values.items():
         key = f"inference/{name}"
@@ -154,6 +162,7 @@ class SettingsDialog(QDialog):
         scroll.setWidgetResizable(True)
         body = QWidget()
         form = QFormLayout(body)
+        form.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         form.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(scroll)
         self.mode = QComboBox(self)
@@ -193,6 +202,9 @@ class SettingsDialog(QDialog):
         form.addRow("しきい値 (0〜1)", self.threshold)
         form.addRow("最大タグ数 (0 = 無制限)", self.maximum)
         form.addRow(self.underscores)
+        self.exclusions = ExclusionBox(settings)
+        self.finished.connect(self.exclusions.cancel_preview)
+        form.addRow(self.exclusions)
         form.addRow("LLM の API URL", self.url)
         form.addRow("LLM モデル名", self.review_model)
         form.addRow(label)
@@ -221,6 +233,7 @@ class SettingsDialog(QDialog):
         grid.addWidget(help_text, grid.rowCount(), 0, 1, 2)
         form.addRow(style_group)
         self.mode.currentIndexChanged.connect(self._update_mode)
+        self.model.currentIndexChanged.connect(self._update_mode)
         self._update_mode()
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
@@ -240,6 +253,8 @@ class SettingsDialog(QDialog):
         self.model.setEnabled(single)
         self.threshold.setEnabled(single)
         self.maximum.setSpecialValueText("モデル既定" if single else "無制限")
+        tagger, variant = self.model.currentData()
+        self.exclusions.set_model(tagger if single else None, variant if single else None)
 
     def _apply(self) -> None:
         device = self.device.currentText().strip()
@@ -276,5 +291,7 @@ class SettingsDialog(QDialog):
             auto_style=self.auto_style.isChecked(),
             style_mode=StyleMode(self.style_mode.currentData()),
             style_tags=enabled,
+            excluded_categories=self.exclusions.categories,
+            excluded_tags=self.exclusions.tags,
         )
         self.accept()

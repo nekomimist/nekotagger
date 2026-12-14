@@ -12,7 +12,7 @@ from nekotagger.inference import prediction_names
 from nekotagger.output import OutputJob, write_text_atomic
 from nekotagger.ratings import canonical_rating
 from nekotagger.rendering import STYLE_NAMES, STYLE_TAGS, StyleMode, StyleObservation
-from nekotagger.tag_filters import normalize_tag_name
+from nekotagger.tag_filters import TagCategory, normalize_tag_name
 from nekotagger.types import TagPrediction
 
 EditOperation = Literal["add", "remove", "rename"]
@@ -35,6 +35,8 @@ class AnalysisSettings:
     auto_style: bool = False
     style_mode: StyleMode = StyleMode.SELECTIVE
     style_tags: frozenset[str] = frozenset(STYLE_TAGS)
+    excluded_categories: frozenset[TagCategory] = frozenset()
+    excluded_tags: frozenset[str] = frozenset()
 
     @property
     def can_check_style(self) -> bool:

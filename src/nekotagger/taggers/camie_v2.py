@@ -11,7 +11,7 @@ import onnxruntime as ort
 from PIL import Image
 
 from nekotagger.errors import ModelError
-from nekotagger.taggers.assets import model_file, read_json
+from nekotagger.taggers.assets import cached_model_file, model_file, read_json
 from nekotagger.taggers.onnx_runtime import create_session
 from nekotagger.types import TagPrediction
 
@@ -189,6 +189,10 @@ class CamieV2Tagger:
             )
             if category in requested
         )
+
+    def load_cached_vocabulary(self) -> None:
+        path = cached_model_file(MODEL_REPO, MODEL_REVISION, METADATA_FILENAME)
+        self._metadata = _load_metadata(path)
 
     def load(self) -> None:
         if self._session is not None:
