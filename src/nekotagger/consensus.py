@@ -20,9 +20,10 @@ from nekotagger.consensus_questions import (
 )
 from nekotagger.errors import ModelError
 from nekotagger.ratings import RATING_ALIASES, RatingResult, tally_ratings
+from nekotagger.review_log import ReviewAttempt
 from nekotagger.tag_filters import normalize_tag_name
 from nekotagger.taggers.registry import create_tagger
-from nekotagger.vision_review import ReviewError, VisionReviewer, reviewable_tags
+from nekotagger.vision_review import ReviewError, ReviewLoopError, VisionReviewer, reviewable_tags
 from nekotagger.vision_review import review_jpeg as review_jpeg
 
 
@@ -196,30 +197,52 @@ def observe(
             "required": ["seen", "evidence"],
             "additionalProperties": False,
         }
-    prompt = (
+    instructions = (
         "Inspect this illustration. For each field report all clearly visible applicable choices. "
         "Use none for clear absence and unclear for an ambiguous, hidden or "
         "uncategorizable detail. "
         "Double check the subject, distinguishing nearby objects. Provide one brief Japanese "
-        "sentence of visible evidence for each field. Return JSON only.\n"
-        + "\n".join(questions)
+        "sentence of visible evidence for each field. "
+    )
+    questionnaire = (
+        "Return JSON only.\n" + "\n".join(questions)
         + "\nField choices: "
         + json.dumps(choices)
     )
     url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
-    data = reviewer.request_object(
-        url,
-        prompt,
-        "observation",
-        {
-            "type": "object",
-            "properties": props,
-            "required": fields,
-            "additionalProperties": False,
-        },
-        options={"seed": 42, "max_tokens": 2000},
-    )
-    if set(data) != set(fields):
+    schema: dict[str, object] = {
+        "type": "object",
+        "properties": props,
+        "required": fields,
+        "additionalProperties": False,
+    }
+    options: dict[str, object] = {"seed": 42, "max_tokens": 2000}
+    try:
+        data = reviewer.request_object(
+            url, instructions + questionnaire, "observation", schema, options=options,
+        )
+    except ReviewLoopError as error:
+        # Reuse the JPEG and votes. Never use the truncated answer or retry twice.
+        retry = ReviewAttempt("observation", reviewer.model, id=error.attempt.id, attempt=2)
+        data = reviewer.request_object(
+            url, instructions + "List each choice at most once. " + questionnaire,
+            "observation", schema, options=options, attempt=retry,
+        )
+        retry.stage = "validation"
+        try:
+            result = _parse_observations(data, choices)
+        except ReviewError as invalid:
+            retry.log("failed", invalid)
+            raise ReviewError(f"{invalid} ({retry.summary()})") from invalid
+        retry.log("recovered")
+        return result
+    return _parse_observations(data, choices)
+
+
+def _parse_observations(
+    data: dict[str, object], choices: dict[str, list[str]],
+) -> dict[str, Observation]:
+    if data.keys() != choices.keys():
         raise ReviewError("LLMの回答と照会した属性が一致しません")
     result = {}
     for key, record in data.items():

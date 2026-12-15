@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from PIL import Image
 
 from nekotagger.errors import InputError, NekoTaggerError
+from nekotagger.review_log import ReviewAttempt
 from nekotagger.tag_filters import TagCategory, normalize_tag_name
 from nekotagger.tag_metadata import lookup_category_exclusions
 from nekotagger.types import CategoryProvider, Tagger, TagPrediction, VocabularyProvider
@@ -50,6 +51,14 @@ VERIFY_PROMPT = (
 
 class ReviewError(NekoTaggerError):
     """A review produced no usable decision for the image."""
+
+
+class ReviewLoopError(ReviewError):
+    """A token-limited response ended with a long repeated sequence."""
+
+    def __init__(self, message: str, attempt: ReviewAttempt) -> None:
+        super().__init__(message)
+        self.attempt = attempt
 
 
 def reviewable_tags(tagger: Tagger, metadata_path: Path | None) -> frozenset[str]:
@@ -180,8 +189,9 @@ class VisionReviewer:
 
     def request_object(
         self, image_url: str, prompt: str, name: str, schema: dict[str, object],
-        *, options: dict[str, object] | None = None,
+        *, options: dict[str, object] | None = None, attempt: ReviewAttempt | None = None,
     ) -> dict[str, object]:
+        attempt = attempt or ReviewAttempt(name, self.model)
         text_message = {"type": "text", "text": prompt}
         payload: dict[str, object] = {
             "model": self.model,
@@ -202,6 +212,8 @@ class VisionReviewer:
             "json_schema": {"name": name, "strict": True, "schema": schema},
         }
         payload.update(options or {})
+        if type(limit := payload.get("max_tokens")) is int:
+            attempt.max_tokens = limit
         for option in self.unsupported_options:
             del payload[option]
         headers = {"Content-Type": "application/json"}
@@ -210,13 +222,17 @@ class VisionReviewer:
         connection = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
         try:
             while True:
+                attempt.http_status = None
+                attempt.schema_enabled = "response_format" in payload
                 if "response_format" not in payload:
                     text_message["text"] = prompt + "\nRequired JSON schema: " + json.dumps(schema)
                 conn = connection(self.host, self.port, timeout=240)
                 try:
                     conn.request("POST", self.path, json.dumps(payload).encode(), headers)
                     response = conn.getresponse()
+                    attempt.http_status = response.status
                     if response.status == 200:
+                        attempt.stage = "envelope"
                         envelope = json.load(response)
                         break
                     detail = response.read(4096).lower()
@@ -232,19 +248,32 @@ class VisionReviewer:
                         }
                         if rejected:
                             self.unsupported_options.update(rejected)
-                            for name in rejected:
-                                del payload[name]
+                            for option in rejected:
+                                del payload[option]
                             continue
                     raise ReviewError(f"review endpoint returned HTTP {response.status}")
                 finally:
                     conn.close()
             choice = envelope["choices"][0]
-            if choice["finish_reason"] != "stop":
+            message = choice.get("message") if isinstance(choice, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            attempt.inspect(choice["finish_reason"], content, envelope.get("usage"))
+            attempt.stage = "completion"
+            if attempt.finish_reason != "stop":
                 raise ReviewError("review endpoint returned an incomplete response")
-            answer = json.loads(choice["message"]["content"])
+            attempt.stage = "content"
+            if not isinstance(content, str):
+                raise ReviewError("expected text in the review response")
+            answer = json.loads(content)
             if not isinstance(answer, dict):
                 raise ReviewError("expected a JSON object")
             return answer
+        except ReviewError as error:
+            attempt.log("failed", error)
+            failure = f"{error} ({attempt.summary()})"
+            if attempt.repeats:
+                raise ReviewLoopError(failure, attempt) from error
+            raise ReviewError(failure) from error
         except (
             OSError,
             http.client.HTTPException,
@@ -253,7 +282,10 @@ class VisionReviewer:
             IndexError,
             TypeError,
         ) as error:
-            raise ReviewError(f"review request or response failed: {error}") from error
+            attempt.log("failed", error)
+            raise ReviewError(
+                f"review request or response failed: {type(error).__name__} ({attempt.summary()})"
+            ) from error
 
     def _propose(self, image_url: str, tags: list[str]) -> dict[str, str]:
         numbered = "\n".join(f"{i} {tag}" for i, tag in enumerate(tags, 1))

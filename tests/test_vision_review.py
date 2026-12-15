@@ -11,9 +11,17 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from nekotagger import review_log
+from nekotagger.consensus import observe
 from nekotagger.errors import InputError, NekoTaggerError
 from nekotagger.types import TagPrediction
-from nekotagger.vision_review import VisionReviewer, _select_removals
+from nekotagger.vision_review import ReviewError, VisionReviewer, _select_removals
+
+
+@pytest.fixture(autouse=True)
+def log_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    return review_log._log_path()
 
 
 class Terminal(io.StringIO):
@@ -57,9 +65,132 @@ def endpoint(monkeypatch: pytest.MonkeyPatch, *responses: Reply) -> list[dict[st
     return requests
 
 
+def truncated(content: str, reason: str = "length") -> Reply:
+    return Reply({
+        "choices": [{"finish_reason": reason, "message": {"content": content}}],
+        "usage": {"prompt_tokens": 449, "completion_tokens": 2000, "extra": "PRIVATE"},
+    })
+
+
+LOOP = '{"pose":{"seen":[' + '"PRIVATE",' * 200
+
+
+def test_consensus_loop_retries_only_the_instruction_and_logs_no_content(
+    monkeypatch: pytest.MonkeyPatch, log_path: Path,
+) -> None:
+    valid = {"pose": {"seen": ["standing"], "evidence": "PRIVATE"}}
+    requests = endpoint(monkeypatch, truncated(LOOP), completion(valid))
+    reviewer = VisionReviewer("http://vision.test:1234/v1", "qwen4", ())
+    result = observe(reviewer, b"PRIVATE", ["pose"])
+    assert result["pose"].seen == ("standing",)
+    first, second = requests
+    content = second["messages"][0]["content"]
+    extra = "List each choice at most once. "
+    assert content[1]["text"].count(extra) == 1
+    content[1]["text"] = content[1]["text"].replace(extra, "")
+    assert first == second and first["max_tokens"] == 2000
+    log = log_path.read_text(encoding="utf-8")
+    for secret in ("PRIVATE", "UFJJVkFURQ==", "standing", "Inspect", "test-only", "vision.test"):
+        assert secret not in log
+    failed, recovered = map(json.loads, log.splitlines())
+    assert failed["id"] == recovered["id"]
+    assert (failed["event"], failed["attempt"]) == ("failed", 1)
+    assert failed["operation"] == "observation" and failed["model"] == "qwen4"
+    assert failed["finish_reason"] == "length" and failed["http_status"] == 200
+    assert failed["completion_tokens"] == failed["max_tokens"] == 2000
+    assert failed["prompt_tokens"] == 449
+    assert failed["repeat_chars"] == 10 and failed["repeats"] == 200
+    assert (recovered["event"], recovered["attempt"]) == ("recovered", 2)
+    assert recovered["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("again", [truncated(LOOP), completion({}), Reply({}, 503)])
+def test_consensus_retry_must_pass_validation_and_cannot_recurse(
+    monkeypatch: pytest.MonkeyPatch, log_path: Path, again: Reply,
+) -> None:
+    requests = endpoint(monkeypatch, truncated(LOOP), again)
+    reviewer = VisionReviewer("http://vision.test:1234/v1", "test", ())
+    with pytest.raises(ReviewError, match="retry=1") as exc:
+        observe(reviewer, b"jpeg", ["pose"])
+    assert len(requests) == 2
+    first, second = map(json.loads, log_path.read_text(encoding="utf-8").splitlines())
+    assert first["id"] == second["id"] and second["id"] in str(exc.value)
+    assert first["event"] == second["event"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (truncated("ordinary long completion " + str(list(range(500)))), "finish_reason=length"),
+        (truncated("abc" * 20), "finish_reason=length"),
+        (truncated(LOOP, "content_filter"), "finish_reason=content_filter"),
+        (truncated(LOOP, "PRIVATE"), "finish_reason=unknown"),
+        (truncated(LOOP, "stop"), "JSONDecodeError"),
+        (Reply({"error": "PRIVATE"}, 503), "HTTP 503"),
+        (Reply({"choices": []}), "IndexError"),
+    ],
+)
+def test_unrelated_failures_do_not_trigger_a_loop_retry(
+    monkeypatch: pytest.MonkeyPatch, log_path: Path, reply: Reply, expected: str,
+) -> None:
+    requests = endpoint(monkeypatch, reply)
+    reviewer = VisionReviewer("http://vision.test:1234/v1", "test", ())
+    with pytest.raises(ReviewError) as exc:
+        observe(reviewer, b"jpeg", ["pose"])
+    assert len(requests) == 1 and expected in str(exc.value)
+    log = log_path.read_text(encoding="utf-8")
+    assert "PRIVATE" not in log + str(exc.value)
+    assert json.loads(log)["id"] in str(exc.value)
+
+
+@pytest.mark.parametrize("name", ["rendering", "remove_ids", "removals"])
+def test_other_review_requests_report_the_loop_without_retrying(
+    monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    requests = endpoint(monkeypatch, truncated(LOOP))
+    reviewer = VisionReviewer("http://vision.test:1234/v1", "test", ())
+    with pytest.raises(ReviewError, match=r"finish_reason=length.*loop=10x200"):
+        reviewer.request_object("url", "prompt", name, {})
+    assert len(requests) == 1
+
+
+def test_timeout_reports_the_stage_without_echoing_exception_text(
+    monkeypatch: pytest.MonkeyPatch, log_path: Path,
+) -> None:
+    def timeout(*args: object, **kwargs: object) -> None:
+        raise TimeoutError("PRIVATE")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "request", timeout)
+    reviewer = VisionReviewer("http://vision.test:1234/v1", "test", ())
+    with pytest.raises(ReviewError, match="TimeoutError") as exc:
+        observe(reviewer, b"jpeg", ["pose"])
+    log = log_path.read_text(encoding="utf-8")
+    assert "PRIVATE" not in log + str(exc.value)
+    failure = json.loads(log)
+    assert failure["error_type"] == "TimeoutError" and failure["stage"] == "request"
+    assert failure["http_status"] is None
+
+
+def test_retry_survives_unwritable_log_and_rejected_schema(
+    monkeypatch: pytest.MonkeyPatch, log_path: Path,
+) -> None:
+    log_path.mkdir(parents=True)
+    requests = endpoint(
+        monkeypatch, Reply({"error": "unsupported response_format"}, 400),
+        truncated(LOOP), completion({"pose": {"seen": ["standing"], "evidence": "ok"}}),
+    )
+    reviewer = VisionReviewer("http://vision.test:1234/v1", "test", ())
+    assert observe(reviewer, b"jpeg", ["pose"])["pose"].seen == ("standing",)
+    assert len(requests) == 3
+    for request in requests[1:]:
+        assert "response_format" not in request
+        assert request["messages"][0]["content"][1]["text"].count("Required JSON schema") == 1
+
+
 def test_two_pass_review_uses_same_image_and_only_approved_removals(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    log_path: Path,
 ) -> None:
     requests = endpoint(
         monkeypatch,
@@ -79,6 +210,7 @@ def test_two_pass_review_uses_same_image_and_only_approved_removals(
     with Image.new("RGBA", (4, 3), (10, 20, 30, 40)) as image:
         assert reviewer.apply(Path("input.webp"), image, tags) == tags[1:]
     assert reviewer.failures == 0
+    assert not log_path.exists()
     assert len(requests) == 2
     first, second = (r["messages"][0]["content"] for r in requests)
     assert first[0] == second[0]
