@@ -11,7 +11,7 @@ from nekotagger.errors import ConflictError, InputError
 from nekotagger.inference import prediction_names
 from nekotagger.output import OutputJob, write_text_atomic
 from nekotagger.ratings import canonical_rating
-from nekotagger.rendering import STYLE_NAMES, STYLE_TAGS, StyleMode, StyleObservation
+from nekotagger.rendering import STYLE_NAMES, STYLE_TAGS, StyleMode, StyleObservation, StyleProfile
 from nekotagger.tag_filters import TagCategory, normalize_tag_name
 from nekotagger.types import TagPrediction
 
@@ -37,6 +37,8 @@ class AnalysisSettings:
     style_tags: frozenset[str] = frozenset(STYLE_TAGS)
     excluded_categories: frozenset[TagCategory] = frozenset()
     excluded_tags: frozenset[str] = frozenset()
+    style_profile: StyleProfile = StyleProfile.AUTO
+    auto_accept_style: bool = False
 
     @property
     def can_check_style(self) -> bool:

@@ -947,7 +947,9 @@ class MainWindow(QMainWindow):
                         self._consensus_done(row, result)
                         ready = result.result is not None
                     if ready and result.settings and result.settings.auto_style:
-                        row.style = StyleReview(result.settings, auto_add=fresh)
+                        row.style = StyleReview(
+                            result.settings, auto_add=fresh and result.settings.auto_accept_style,
+                        )
                         self._submit_style(index)
                 changed.add(index)
         if changed:

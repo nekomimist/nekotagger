@@ -28,7 +28,7 @@ from nekotagger.consensus import TaggingMode
 from nekotagger.errors import InputError
 from nekotagger.gui_exclusions import ExclusionBox, parse_excluded_tags
 from nekotagger.gui_workers import AnalysisSettings
-from nekotagger.rendering import STYLE_TAGS, StyleMode
+from nekotagger.rendering import STYLE_TAGS, StyleMode, StyleProfile
 from nekotagger.tag_filters import TagCategory
 from nekotagger.vision_review import VisionReviewer
 
@@ -99,6 +99,10 @@ def load_inference_settings(store: QSettings) -> AnalysisSettings:
         style_mode = StyleMode(read("style_mode"))
     except ValueError:
         style_mode = defaults.style_mode
+    try:
+        style_profile = StyleProfile(read("style_profile"))
+    except ValueError:
+        style_profile = defaults.style_profile
     style_tags = defaults.style_tags
     if store.contains("inference/style_tags"):
         style_tags = style_tags.intersection(read("style_tags").split(","))
@@ -116,7 +120,9 @@ def load_inference_settings(store: QSettings) -> AnalysisSettings:
         auto_style=bool(
             url and style_tags and store.value("inference/auto_style", False, type=bool)
         ),
+        auto_accept_style=bool(store.value("inference/auto_accept_style", False, type=bool)),
         style_mode=style_mode,
+        style_profile=style_profile,
         style_tags=style_tags,
         excluded_categories=frozenset(c for c in TagCategory if c.value in categories),
         excluded_tags=parse_excluded_tags(read("excluded_tags")),
@@ -135,7 +141,9 @@ def save_inference_settings(store: QSettings, settings: AnalysisSettings) -> boo
         "review_url": settings.review_url,
         "review_model": settings.review_model,
         "auto_style": settings.auto_style,
+        "auto_accept_style": settings.auto_accept_style,
         "style_mode": settings.style_mode.value,
+        "style_profile": settings.style_profile.value,
         "style_tags": ",".join(sorted(settings.style_tags)),
         "excluded_categories": ",".join(sorted(c.value for c in settings.excluded_categories)),
         "excluded_tags": ",".join(sorted(settings.excluded_tags)),
@@ -210,24 +218,40 @@ class SettingsDialog(QDialog):
         form.addRow(label)
         style_group = QGroupBox("描法タグの補完", self)
         grid = QGridLayout(style_group)
-        self.auto_style = QCheckBox("タグ付け時に Vision LLM で自動補完する")
+        self.auto_style = QCheckBox("タグ付け時に Vision LLM で描法を自動判定する")
         self.auto_style.setChecked(settings.auto_style)
         grid.addWidget(self.auto_style, 0, 0, 1, 2)
+        self.auto_accept_style = QCheckBox("新規の下書きでは描法タグを自動採用する")
+        self.auto_accept_style.setChecked(settings.auto_accept_style)
+        self.auto_accept_style.setEnabled(self.auto_style.isChecked())
+        self.auto_style.toggled.connect(self.auto_accept_style.setEnabled)
+        grid.addWidget(self.auto_accept_style, 1, 0, 1, 2)
+        self.style_profile = QComboBox()
+        self.style_profile.setAccessibleName("描法のモデル別設定")
+        self.style_profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.style_profile.addItem("自動", StyleProfile.AUTO.value)
+        self.style_profile.addItem("標準 (長辺768px)", StyleProfile.STANDARD.value)
+        self.style_profile.addItem("Qwen4 向け (長辺512px)", StyleProfile.QWEN4.value)
+        self.style_profile.setCurrentIndex(self.style_profile.findData(settings.style_profile.value))
+        self.review_model.textChanged.connect(self._update_style_profile)
+        self._update_style_profile()
+        grid.addWidget(QLabel("モデル別設定"), 2, 0)
+        grid.addWidget(self.style_profile, 2, 1)
         self.style_mode = QComboBox()
         self.style_mode.addItem("明確な特徴のみ", StyleMode.SELECTIVE.value)
         self.style_mode.addItem("広めに拾う", StyleMode.PRIORITY.value)
         self.style_mode.setCurrentIndex(self.style_mode.findData(settings.style_mode.value))
         self.style_mode.setAccessibleName("描法の判定基準")
-        grid.addWidget(QLabel("判定基準"), 1, 0)
-        grid.addWidget(self.style_mode, 1, 1)
+        grid.addWidget(QLabel("判定基準"), 3, 0)
+        grid.addWidget(self.style_mode, 3, 1)
         self.style_tags = {}
         for i, tag in enumerate(STYLE_TAGS):
             check = QCheckBox(tag)
             check.setChecked(tag in settings.style_tags)
             self.style_tags[tag] = check
-            grid.addWidget(check, 2 + i // 2, i % 2)
+            grid.addWidget(check, 4 + i // 2, i % 2)
         help_text = QLabel(
-            "手動補完でも同じ基準と対象タグを使います。1枚につき最大1タグです。"
+            "自動採用がオフのときや手動補完では、候補を確認して「追加」「見送る」を選べます。"
         )
         help_text.setWordWrap(True)
         grid.addWidget(help_text, grid.rowCount(), 0, 1, 2)
@@ -247,6 +271,11 @@ class SettingsDialog(QDialog):
         width = max(self.minimumWidth(), body.minimumSizeHint().width() + 44)
         height = min(body.sizeHint().height() + 60, self.screen().availableSize().height() - 60)
         self.resize(width, height)
+
+    def _update_style_profile(self) -> None:
+        profile = StyleProfile.AUTO.resolve(self.review_model.text())
+        label = self.style_profile.itemText(self.style_profile.findData(profile.value))
+        self.style_profile.setItemText(0, f"自動 · {label}")
 
     def _update_mode(self) -> None:
         single = self.mode.currentData() == TaggingMode.SINGLE
@@ -269,7 +298,7 @@ class SettingsDialog(QDialog):
             if mode == TaggingMode.CONSENSUS and not url:
                 raise InputError("3モデル統合にはLLMのAPI URLとモデル名を指定してください。")
             if self.auto_style.isChecked() and not url:
-                raise InputError("描法の自動補完にはLLMのAPI URLとモデル名を指定してください。")
+                raise InputError("描法の自動判定にはLLMのAPI URLとモデル名を指定してください。")
             enabled = frozenset(t for t, check in self.style_tags.items() if check.isChecked())
             if self.auto_style.isChecked() and not enabled:
                 raise InputError("補完する描法タグを1つ以上選んでください。")
@@ -289,7 +318,9 @@ class SettingsDialog(QDialog):
             model,
             mode,
             auto_style=self.auto_style.isChecked(),
+            auto_accept_style=self.auto_accept_style.isChecked(),
             style_mode=StyleMode(self.style_mode.currentData()),
+            style_profile=StyleProfile(self.style_profile.currentData()),
             style_tags=enabled,
             excluded_categories=self.exclusions.categories,
             excluded_tags=self.exclusions.tags,

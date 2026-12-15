@@ -298,7 +298,9 @@ class Background:
         try:
             reviewer = self._get_reviewer(settings)
             with load_image(task.source) as image:
-                observation = observe_style(reviewer, image, settings.style_mode)
+                observation = observe_style(
+                    reviewer, image, settings.style_mode, profile=settings.style_profile,
+                )
             self.results.put(StyleUpdate(folder, task, observation))
         except Exception as error:
             self.results.put(StyleUpdate(folder, task, error=str(error)))

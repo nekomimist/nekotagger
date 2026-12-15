@@ -16,7 +16,7 @@ from nekotagger.gui_project import Project
 from nekotagger.gui_state import AnalysisSettings, StyleReview, read_row
 from nekotagger.gui_workers import Background
 from nekotagger.output import OutputJob
-from nekotagger.rendering import STYLE_TAGS, StyleMode, StyleObservation
+from nekotagger.rendering import STYLE_TAGS, StyleMode, StyleObservation, StyleProfile
 from nekotagger.types import TagPrediction
 from nekotagger.vision_review import ReviewError, VisionReviewer
 
@@ -76,11 +76,19 @@ def test_style_settings(window, tmp_path, monkeypatch):
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: messages.append(args[-1]))
     dialog = SettingsDialog(AnalysisSettings(), window)
     assert not dialog.auto_style.isChecked()
+    assert not dialog.auto_accept_style.isChecked() and not dialog.auto_accept_style.isEnabled()
     dialog.auto_style.setChecked(True)
+    assert dialog.auto_accept_style.isEnabled() and not dialog.auto_accept_style.isChecked()
     dialog._apply()
     assert len(messages) == 1 and not dialog.result()
     dialog.url.setText(SETTINGS.review_url)
+    assert "768px" in dialog.style_profile.currentText()
+    dialog.review_model.setText("qwen4-35b-a3b")
+    assert "512px" in dialog.style_profile.currentText()
+    assert dialog.style_profile.currentData() == StyleProfile.AUTO.value
     dialog.review_model.setText(SETTINGS.review_model)
+    assert "768px" in dialog.style_profile.currentText()
+    dialog.style_profile.setCurrentIndex(dialog.style_profile.findData(StyleProfile.QWEN4.value))
     dialog.style_mode.setCurrentIndex(1)
     for check in dialog.style_tags.values():
         check.setChecked(False)
@@ -90,11 +98,50 @@ def test_style_settings(window, tmp_path, monkeypatch):
     dialog._apply()
     expected = replace(
         SETTINGS, variant="v1.1", auto_style=True,
+        style_profile=StyleProfile.QWEN4,
         style_mode=StyleMode.PRIORITY, style_tags=frozenset({"draft"}),
     )
     assert dialog.settings == expected
     assert save_inference_settings(store, expected)
     assert load_inference_settings(QSettings(path, QSettings.Format.IniFormat)) == expected
+    dialog = SettingsDialog(expected, window)
+    dialog.auto_accept_style.setChecked(True)
+    dialog.auto_style.setChecked(False)
+    assert not dialog.auto_accept_style.isEnabled()
+    dialog.auto_style.setChecked(True)
+    assert dialog.auto_accept_style.isChecked()
+    dialog._apply()
+    assert dialog.settings == replace(expected, auto_accept_style=True)
+    assert save_inference_settings(store, dialog.settings)
+    assert load_inference_settings(QSettings(path, QSettings.Format.IniFormat)) == dialog.settings
+    store.remove("inference/auto_accept_style")
+    assert load_inference_settings(store) == expected
+    store.setValue("inference/style_profile", "unknown")
+    assert load_inference_settings(store) == replace(expected, style_profile=StyleProfile.AUTO)
+
+
+def test_style_profile_override_and_auto_share_the_manual_action(window, tmp_path, monkeypatch):
+    image(tmp_path, "a", "original")
+    calls = []
+
+    def request(self, url, prompt, name, *args, **kwargs):
+        calls.append((self.model, "rules out lineart" in prompt))
+        return {"style": "draft", "evidence": "背景は白地に細い線のみ。"}
+
+    monkeypatch.setattr(VisionReviewer, "request_object", request)
+    window.open_folder(tmp_path)
+    wait(lambda: not window.scanning)
+    row = window.model.rows[0]
+    for model, profile in (
+        ("alias", StyleProfile.QWEN4),
+        ("qwen4-35b-a3b", StyleProfile.STANDARD),
+        ("qwen4-35b-a3b", StyleProfile.AUTO),
+    ):
+        window.settings = replace(SETTINGS, review_model=model, style_profile=profile)
+        window.style_action.trigger()
+        wait(lambda: not row.busy)
+        assert row.pending_style() == "draft" and row.draft == ("original",)
+    assert calls == [("alias", True), ("qwen4-35b-a3b", False), ("qwen4-35b-a3b", True)]
 
 
 def test_manual_supplement_keeps_drafts_and_review(window, tmp_path, monkeypatch):
@@ -182,7 +229,12 @@ def test_undo_keeps_independent_review_decisions(window, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", list(TaggingMode))
-def test_automatic_style_is_independent_of_votes(window, tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize(
+    ("auto_style", "auto_accept"), [(False, True), (True, False), (True, True)],
+)
+def test_automatic_style_is_independent_of_votes(
+    window, tmp_path, monkeypatch, mode, auto_style, auto_accept,
+):
     from nekotagger import gui_workers
 
     image(tmp_path, "a")
@@ -206,23 +258,54 @@ def test_automatic_style_is_independent_of_votes(window, tmp_path, monkeypatch, 
         def prepare(self, images, excluded):
             assert not excluded
             votes = {"sky": [Vote(model, 0.95, 0.5, True) for model in MODELS]}
+            if mode == TaggingMode.CONSENSUS:
+                votes["window"] = [Vote(MODELS[0], 0.99, 0.5, True)]
             return [make_plan(votes, vision=mode == TaggingMode.CONSENSUS)]
 
     def request(self, url, prompt, name, *args, **kwargs):
-        calls.append(name)
+        calls.append((name, "rules out lineart" in prompt))
+        if name == "observation":
+            return {"objects": {"seen": ["none"], "evidence": "窓は見えない。"}}
         return {"style": "graphite_(medium)", "evidence": "鉛筆の線"}
 
     monkeypatch.setattr(Background, "_load_tagger", lambda *args: FakeTagger())
     monkeypatch.setattr(gui_workers, "reviewable_tags", lambda *args: frozenset())
     monkeypatch.setattr(gui_workers, "ConsensusEngine", FakeEngine)
     monkeypatch.setattr(VisionReviewer, "request_object", request)
-    window.settings = replace(SETTINGS, mode=mode, auto_style=True, keep_underscores=True)
+    window.settings = replace(
+        SETTINGS, mode=mode, keep_underscores=True, review_model="qwen4-35b-a3b",
+        auto_style=auto_style, auto_accept_style=auto_accept,
+    )
     window.open_folder(tmp_path)
     wait(lambda: window.model.rows and not window.model.rows[0].busy)
     a, b = window.model.rows
-    assert calls == ["rendering"]
-    assert a.draft == a.predicted_names() == ("sky", "graphite_(medium)")
-    assert not a.pending_style() and not window.use_predictions.isVisible()
+    expected = [("observation", False)] if mode == TaggingMode.CONSENSUS else []
+    if not auto_style:
+        assert calls == expected and a.style is None and a.draft == ("sky",)
+        window.style_action.trigger()
+        wait(lambda: not a.busy)
+        assert calls == [*expected, ("rendering", True)]
+        assert a.draft == ("sky",) and a.pending_style() == "graphite_(medium)"
+        return
+    assert calls == [*expected, ("rendering", True)]
+    assert not window.use_predictions.isVisible()
+    if auto_accept:
+        assert a.draft == a.predicted_names() == ("sky", "graphite_(medium)")
+        assert not a.pending_style()
+    else:
+        assert a.draft == a.predicted_names() == ("sky",)
+        assert a.pending_style() == "graphite_(medium)"
+        window.save_button.click()
+        wait(lambda: not window.saving)
+        assert a.job.target.read_text(encoding="utf-8") == "sky\n"
+        window.filter_box.setCurrentIndex(4)
+        assert window.filtered.rowCount() == 1
+        window.view.setCurrentIndex(window.filtered.index(0, 2))
+        assert window.style_editor.evidence.text() == "鉛筆の線"
+        window.style_editor.add.click()
+        assert a.draft == ("sky", "graphite_(medium)") and not a.pending_style()
+        assert window.filtered.rowCount() == 0
+        window.filter_box.setCurrentIndex(0)
     assert b.draft == ("original",) and b.style is None
     window._request_analysis([1])
     wait(lambda: not b.busy)
@@ -260,7 +343,10 @@ def test_retry_style_and_preserve_concurrent_edit(window, tmp_path, monkeypatch)
 def test_style_project_and_legacy_rows(window, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
-    settings = replace(SETTINGS, style_tags=frozenset({"draft"}))
+    settings = replace(
+        SETTINGS, style_tags=frozenset({"draft"}), style_profile=StyleProfile.QWEN4,
+        auto_style=True, auto_accept_style=True,
+    )
     rows = [image(tmp_path, str(i), "tag") for i in range(4)]
     rows[0].style = StyleReview(settings, stage="running")
     rows[1].style = StyleReview(settings)
@@ -271,9 +357,18 @@ def test_style_project_and_legacy_rows(window, tmp_path, monkeypatch):
     try:
         project.write(tmp_path, tmp_path, False, settings, 0, rows, range(len(rows)))
         assert project.read().rows == rows
+        assert project.read().settings == settings
+        info = json.loads(project.db.execute("SELECT info FROM project").fetchone()[0])
+        del info["settings"]["style_profile"]
+        del info["settings"]["auto_accept_style"]
+        old = json.loads(project.db.execute("SELECT state FROM images WHERE id=1").fetchone()[0])
+        del old["style"]["settings"]["style_profile"]
+        del old["style"]["settings"]["auto_accept_style"]
         raw = json.loads(project.db.execute("SELECT state FROM images WHERE id=2").fetchone()[0])
         del raw["style"]
         with project.db:
+            project.db.execute("UPDATE project SET info=?", (json.dumps(info),))
+            project.db.execute("UPDATE images SET state=? WHERE id=1", (json.dumps(old),))
             project.db.execute("UPDATE images SET state=? WHERE id=2", (json.dumps(raw),))
     finally:
         project.close()
@@ -281,6 +376,10 @@ def test_style_project_and_legacy_rows(window, tmp_path, monkeypatch):
     monkeypatch.setattr(Background, "check_style", lambda self, *args: calls.append(args))
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No)
     window.open_project(path)
+    assert window.settings.style_profile == StyleProfile.AUTO
+    assert window.settings.auto_style and not window.settings.auto_accept_style
+    assert not window.model.rows[1].style.settings.auto_accept_style
+    assert window.model.rows[1].style.settings.style_profile == StyleProfile.AUTO
     assert len(calls) == 1 and calls[0][1].index == 0 and calls[0][2] == settings
     assert window.model.rows[1].pending_style() == "draft"
     assert window.model.rows[2].style is None
