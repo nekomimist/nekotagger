@@ -105,6 +105,7 @@ class ImageView(QGraphicsView):
 class ImagePreviewDialog(QDialog):
     def __init__(self, title: str, parent: QWidget) -> None:
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_WindowPropagation)
         self.setWindowTitle(title)
         self.setWindowFlag(Qt.WindowType.WindowMinMaxButtonsHint)
         self.resize(1000, 720)

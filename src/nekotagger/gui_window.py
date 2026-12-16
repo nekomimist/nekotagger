@@ -14,6 +14,7 @@ from PySide6.QtCore import QEvent, QModelIndex, QSettings, QSignalBlocker, QSize
 from PySide6.QtGui import QCloseEvent, QKeySequence, QPixmap, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -67,6 +69,7 @@ from nekotagger.gui_table import (
     TagChips,
     row_status,
 )
+from nekotagger.gui_tooltip import wrapped_tooltip
 from nekotagger.gui_workers import (
     AnalysisSettings,
     Background,
@@ -161,6 +164,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.open_button)
         project_button = QPushButton("作業ファイル")
         project_menu = QMenu(project_button)
+        project_menu.setAttribute(Qt.WidgetAttribute.WA_WindowPropagation)
         self.create_project_action = project_menu.addAction(
             "作業ファイルを作成…", self._choose_new_project,
         )
@@ -172,6 +176,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(project_button)
         self.output_button = QPushButton("出力先…")
         output_menu = QMenu(self.output_button)
+        output_menu.setAttribute(Qt.WidgetAttribute.WA_WindowPropagation)
         output_menu.addAction("画像と同じフォルダー", self._use_image_folder)
         output_menu.addAction("別のフォルダー…", self._choose_output)
         self.output_button.setMenu(output_menu)
@@ -182,6 +187,14 @@ class MainWindow(QMainWindow):
         toolbar.addStretch()
         self.progress = _plain_label()
         toolbar.addWidget(self.progress)
+        self.font_size = QComboBox()
+        self.font_size.setAccessibleName("文字サイズ")
+        self.font_size.addItem("小", "small")
+        self.font_size.addItem("大", "large")
+        if settings_store is not None and settings_store.value("window/font_size") == "large":
+            self.font_size.setCurrentIndex(1)
+        toolbar.addWidget(_plain_label("文字サイズ"))
+        toolbar.addWidget(self.font_size)
         configure = QPushButton("推論設定…")
         configure.clicked.connect(self._configure)
         toolbar.addWidget(configure)
@@ -218,6 +231,7 @@ class MainWindow(QMainWindow):
         self.analyze_button.setToolTip("選択した方式でタグを予測します。")
         self.analyze_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         analysis_menu = QMenu(self.analyze_button)
+        analysis_menu.setAttribute(Qt.WidgetAttribute.WA_WindowPropagation)
         self.review_action = analysis_menu.addAction(
             "現在のタグをLLMでレビュー", self._review_selected,
         )
@@ -242,7 +256,6 @@ class MainWindow(QMainWindow):
         self.view.setShowGrid(False)
         self.view.verticalHeader().hide()
         self.view.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        self.view.verticalHeader().setDefaultSectionSize(75)
         header = self.view.horizontalHeader()
         header.setMinimumSectionSize(28)
         for column, width in ((CHECK, 30), (THUMBNAIL, 102), (FILE, 177)):
@@ -260,10 +273,6 @@ class MainWindow(QMainWindow):
         editor = QWidget()
         editor_layout = QVBoxLayout(editor)
         self.editor_title = _plain_label("タグ編集")
-        title_font = self.editor_title.font()
-        title_font.setBold(True)
-        title_font.setPointSize(title_font.pointSize() + 2)
-        self.editor_title.setFont(title_font)
         self.editor_title.setWordWrap(True)
         editor_layout.addWidget(self.editor_title)
         self.editor_info = _plain_label()
@@ -388,9 +397,29 @@ class MainWindow(QMainWindow):
         self.timer.setInterval(45)
         self.timer.timeout.connect(self._poll)
         self.timer.start()
+        self.font_size.currentIndexChanged.connect(self._apply_font_size)
+        self._apply_font_size()
         self._refresh_editor()
         self._refresh_status()
         self._restore_window_size()
+
+    def _apply_font_size(self) -> None:
+        scale = 1.5 if self.font_size.currentData() == "large" else 1.0
+        font = QApplication.font()
+        title_font = QApplication.font()
+        title_font.setBold(True)
+        if font.pointSizeF() > 0:
+            title_font.setPointSizeF((font.pointSize() + 2) * scale)
+            font.setPointSizeF(font.pointSizeF() * scale)
+        else:
+            title_font.setPixelSize(round((font.pixelSize() + 2) * scale))
+            font.setPixelSize(round(font.pixelSize() * scale))
+        self.setFont(font)
+        QToolTip.setFont(font)
+        self.editor_title.setFont(title_font)
+        self.view.verticalHeader().setDefaultSectionSize(round(75 * scale))
+        _size_tag_list(self.saved_list, 4)
+        _size_tag_list(self.proposals, 3)
 
     def _restore_window_size(self) -> None:
         store = self.settings_store
@@ -442,6 +471,7 @@ class MainWindow(QMainWindow):
             size = self._preferred_size
         store.setValue("window/size", size)
         store.setValue("window/maximized", self._last_maximized)
+        store.setValue("window/font_size", self.font_size.currentData())
         store.sync()
 
     def _configure(self) -> None:
@@ -1203,7 +1233,7 @@ class MainWindow(QMainWindow):
             filter(None, (row.tag_error, row.review_error, row.file_error, row.save_error))
         )
         self.editor_info.setText("\n".join(filter(None, (row_status(row), errors))))
-        self.editor_info.setToolTip(str(row.job.target))
+        self.editor_info.setToolTip(wrapped_tooltip(str(row.job.target)))
         self._show_preview()
         previous = self.saved_list.currentItem()
         selected_tag = previous.text() if previous else ""

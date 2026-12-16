@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -161,6 +161,7 @@ def save_inference_settings(store: QSettings, settings: AnalysisSettings) -> boo
 class SettingsDialog(QDialog):
     def __init__(self, settings: AnalysisSettings, parent: QWidget) -> None:
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_WindowPropagation)
         self.settings = settings
         self.setWindowTitle("推論設定")
         self.setMinimumWidth(440)
@@ -168,7 +169,7 @@ class SettingsDialog(QDialog):
         scroll = QScrollArea()
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
-        body = QWidget()
+        body = QWidget(self)
         form = QFormLayout(body)
         form.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         form.setContentsMargins(0, 0, 0, 0)
@@ -210,7 +211,7 @@ class SettingsDialog(QDialog):
         form.addRow("しきい値 (0〜1)", self.threshold)
         form.addRow("最大タグ数 (0 = 無制限)", self.maximum)
         form.addRow(self.underscores)
-        self.exclusions = ExclusionBox(settings)
+        self.exclusions = ExclusionBox(settings, body)
         self.finished.connect(self.exclusions.cancel_preview)
         form.addRow(self.exclusions)
         form.addRow("LLM の API URL", self.url)
@@ -268,8 +269,9 @@ class SettingsDialog(QDialog):
         scroll.setWidget(body)
         layout.addWidget(buttons)
         # Keep OK/Cancel accessible even if the form needs vertical scrolling.
-        width = max(self.minimumWidth(), body.minimumSizeHint().width() + 44)
-        height = min(body.sizeHint().height() + 60, self.screen().availableSize().height() - 60)
+        available = self.screen().availableSize()
+        width = min(body.minimumSizeHint().width() + 44, available.width() - 40)
+        height = min(body.sizeHint().height() + 60, available.height() - 60)
         self.resize(width, height)
 
     def _update_style_profile(self) -> None:

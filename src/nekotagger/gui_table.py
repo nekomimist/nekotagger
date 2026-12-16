@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from nekotagger.gui_state import ImageRow
+from nekotagger.gui_tooltip import wrapped_tooltip
 
 CHECK, THUMBNAIL, FILE, TAGS, REVIEW = range(5)
 CHIPS_ROLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -102,19 +103,22 @@ class ImageTableModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.DisplayRole:
                 return f"{row.name}\n{row_status(row)}"
             if role == Qt.ItemDataRole.ToolTipRole:
-                return "\n".join(
+                details = "\n".join(
                     filter(
                         None,
                         (row.name, row.tag_error, row.review_error, row.file_error, row.save_error,
                          row.style.error if row.style else ""),
                     )
                 )
+                return wrapped_tooltip(details)
         if column == TAGS:
             if row.consensus is not None:
                 accepted = row.consensus.names(keep_underscores=True)
                 if role == CHIPS_ROLE:
                     return accepted
-                if role in {Qt.ItemDataRole.AccessibleTextRole, Qt.ItemDataRole.ToolTipRole}:
+                if role == Qt.ItemDataRole.ToolTipRole:
+                    return wrapped_tooltip(", ".join(accepted))
+                if role == Qt.ItemDataRole.AccessibleTextRole:
                     return ", ".join(accepted)
                 if role == Qt.ItemDataRole.DisplayRole:
                     return "" if accepted else "採用タグなし"
@@ -122,7 +126,8 @@ class ImageTableModel(QAbstractTableModel):
             if role == CHIPS_ROLE:
                 return tags
             if role == Qt.ItemDataRole.ToolTipRole and row.predictions:
-                return "\n".join(f"{tag.name}  {tag.confidence:.0%}" for tag in row.predictions)
+                scores = "\n".join(f"{tag.name}  {tag.confidence:.0%}" for tag in row.predictions)
+                return wrapped_tooltip(scores)
             if role == Qt.ItemDataRole.AccessibleTextRole and tags:
                 return ", ".join(tags)
             if role == Qt.ItemDataRole.DisplayRole:
@@ -136,7 +141,7 @@ class ImageTableModel(QAbstractTableModel):
             if role == CHIPS_ROLE:
                 return [tag for tag, _ in proposals]
             if role == Qt.ItemDataRole.ToolTipRole and proposals:
-                return "\n".join(f"{tag}  {reason}" for tag, reason in proposals)
+                return wrapped_tooltip("\n".join(f"{tag}  {reason}" for tag, reason in proposals))
             if role == Qt.ItemDataRole.AccessibleTextRole and proposals:
                 return ", ".join(tag for tag, _ in proposals)
             if role == Qt.ItemDataRole.DisplayRole:

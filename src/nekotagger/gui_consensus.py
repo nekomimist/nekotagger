@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from nekotagger.gui_state import ImageRow
+from nekotagger.gui_tooltip import wrapped_tooltip
 from nekotagger.ratings import RATING_NAMES, canonical_rating
 from nekotagger.tag_filters import normalize_tag_name
 
@@ -131,7 +132,9 @@ class ConsensusEditor(QWidget):
         for d in held:
             tag = d.tag if row.keep_underscores else d.tag.replace("_", " ")
             item = QListWidgetItem(tag, self.held)
-            item.setToolTip(d.explanation())
+            explanation = d.explanation()
+            item.setData(Qt.ItemDataRole.UserRole, explanation)
+            item.setToolTip(wrapped_tooltip(explanation))
             if tag == selected:
                 self.held.setCurrentItem(item)
         self.toggle.setText(f"保留・未追加のタグ　{len(held)} 件")
@@ -157,7 +160,7 @@ class ConsensusEditor(QWidget):
     def _held_selected(self, item: QListWidgetItem | None) -> None:
         self.add.setEnabled(item is not None and not self.saving)
         if item:
-            self.held_evidence.setText(item.toolTip())
+            self.held_evidence.setText(item.data(Qt.ItemDataRole.UserRole))
         else:
             self.held_evidence.clear()
 

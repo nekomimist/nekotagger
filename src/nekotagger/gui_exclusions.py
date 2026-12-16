@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QToolButton,
+    QWidget,
 )
 
 from nekotagger.consensus import MODELS
@@ -76,8 +77,8 @@ def _preview(
 
 
 class ExclusionBox(QGroupBox):
-    def __init__(self, settings: AnalysisSettings) -> None:
-        super().__init__("予測から除外するタグ")
+    def __init__(self, settings: AnalysisSettings, parent: QWidget) -> None:
+        super().__init__("予測から除外するタグ", parent)
         grid = QGridLayout(self)
         grid.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self.named = QCheckBox("固有名をまとめて除外 (全Tagger共通)")
@@ -104,7 +105,7 @@ class ExclusionBox(QGroupBox):
         self.expand.setAutoRaise(True)
         self.expand.setCheckable(True)
         grid.addWidget(self.expand, 5, 0, 1, 2)
-        self.editor = QPlainTextEdit()
+        self.editor = QPlainTextEdit(self)
         self.editor.setAccessibleName("個別に除外するタグ")
         self.editor.setPlaceholderText("カンマまたは改行で区切る (例: ai-generated, blue eyes)")
         self.editor.setFixedHeight(self.editor.fontMetrics().lineSpacing() * 3 + 14)

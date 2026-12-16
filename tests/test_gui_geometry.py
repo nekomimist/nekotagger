@@ -109,8 +109,84 @@ def test_resize_on_small_screen_then_close_minimized(launch: Launch, maximized: 
         assert window.size() == chosen
 
 
+def test_font_size_switch_and_restore(launch: Launch) -> None:
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QApplication, QToolTip
+
+    from nekotagger.gui_settings import SettingsDialog
+    from nekotagger.gui_zoom import ImagePreviewDialog
+
+    screen = QRect(0, 0, 1600, 1000)
+    with launch(screen) as window:
+        assert window.font_size.currentText() == "小"
+        normal = QApplication.font().pointSizeF()
+        title = window.editor_title.font().pointSizeF()
+        assert window.view.font().pointSizeF() == normal
+        preview = ImagePreviewDialog("test", window)
+        window.font_size.setCurrentText("大")
+        assert window.view.font().pointSizeF() == normal * 1.5
+        assert QToolTip.font().pointSizeF() == normal * 1.5
+        assert window.editor_title.font().pointSizeF() == title * 1.5
+        assert window.view.verticalHeader().defaultSectionSize() > 75
+        assert preview.fit_button.font().pointSizeF() == normal * 1.5
+        preview.close()
+        dialog = SettingsDialog(window.settings, window)
+        assert dialog.mode.font().pointSizeF() == normal * 1.5
+        dialog.reject()
+    with launch(screen) as window:
+        assert window.font_size.currentText() == "大"
+        assert window.view.font().pointSizeF() == normal * 1.5
+        window.font_size.setCurrentText("小")
+        assert window.view.font().pointSizeF() == normal
+        assert QToolTip.font().pointSizeF() == normal
+        assert window.editor_title.font().pointSizeF() == title
+        assert window.view.verticalHeader().defaultSectionSize() == 75
+    with launch(screen) as window:
+        assert window.font_size.currentText() == "小"
+
+
+def test_tag_tooltip_wraps_without_changing_tag_text(launch: Launch) -> None:
+    from PySide6.QtCore import QEvent, QRect, Qt
+    from PySide6.QtGui import QHelpEvent, QTextDocument
+    from PySide6.QtWidgets import QApplication, QToolTip
+
+    from nekotagger.consensus import ConsensusResult, Decision
+    from nekotagger.gui_state import ImageRow
+    from nekotagger.gui_table import TAGS
+    from nekotagger.output import OutputJob
+    from nekotagger.ratings import RatingResult
+
+    tags = ["<b>sky</b>", "clouds_&_sun", "a" * 160, *(f"tree_{i}" for i in range(30))]
+    decisions = {tag: Decision(tag, (), True, "", None) for tag in tags}
+    result = ConsensusResult(decisions, RatingResult((), {}, None))
+    job = OutputJob(Path("test.png"), Path("test.txt"))
+    with launch(QRect(0, 0, 1600, 1000)) as window:
+        window.font_size.setCurrentText("大")
+        window.model.reset_rows([ImageRow(job, "test.png", consensus=result)])
+        index = window.filtered.index(0, TAGS)
+        assert index.data(Qt.ItemDataRole.AccessibleTextRole) == ", ".join(tags)
+        viewport = window.view.viewport()
+        pos = window.view.visualRect(index).center()
+        event = QHelpEvent(QEvent.Type.ToolTip, pos, viewport.mapToGlobal(pos))
+        QApplication.sendEvent(viewport, event)
+        try:
+            tip = next(
+                widget for widget in QApplication.topLevelWidgets()
+                if widget.isVisible() and widget.windowType() == Qt.WindowType.ToolTip
+            )
+            assert tip.font().pointSizeF() == window.view.font().pointSizeF()
+            assert tip.width() < tip.screen().availableSize().width()
+            assert tip.height() > 2 * tip.fontMetrics().height()
+            document = QTextDocument()
+            document.setHtml(QToolTip.text())
+            assert document.toPlainText().replace("\u200b", "") == ", ".join(tags)
+        finally:
+            QToolTip.hideText()
+
+
+@pytest.mark.parametrize("font_size", ["小", "大"])
 def test_edit_and_save_with_mouse_on_small_screen(
-    launch: Launch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    launch: Launch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, font_size: str,
 ) -> None:
     from PySide6.QtCore import QRect, Qt
     from PySide6.QtTest import QTest
@@ -148,6 +224,10 @@ def test_edit_and_save_with_mouse_on_small_screen(
         assert outer.horizontalScrollBar().maximum() > 0
         click(window.open_button)
         wait_for(lambda: window.saved_list.count() == 1)
+        window.saved_list.setCurrentRow(0)
+        window.font_size.setCurrentText(font_size)
+        assert window.saved_list.currentRow() == 0
+        assert window.saved_list.minimumHeight() >= window.saved_list.sizeHintForRow(0)
         click(window.tag_input)
         QTest.keyClicks(window.tag_input, "sky")
         click(window.apply_edit)
