@@ -279,6 +279,25 @@ def test_unsupported_options_are_omitted_for_the_remaining_images(
     assert "Required JSON schema" in requests[2]["messages"][0]["content"][1]["text"]
 
 
+def test_option_rejections_without_parameter_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = endpoint(
+        monkeypatch,
+        Reply({"error": {"message": "only text output is supported"}}, 400),
+        Reply({"error": {"message": "unknown reasoning effort"}}, 400),
+        completion({"ok": True}),
+        completion({"ok": True}),
+    )
+    reviewer = VisionReviewer("http://vision.test:1234/v1", "Qwen4-35B-A3B", ())
+    for _ in range(2):
+        assert reviewer.request_object("url", "prompt", "check", {}) == {"ok": True}
+    first, second, third, cached = requests
+    assert "response_format" in first and "reasoning_effort" in first
+    assert "response_format" not in second and "reasoning_effort" in second
+    assert "response_format" not in third and "reasoning_effort" not in third
+    assert third == cached
+    assert third["messages"][0]["content"][1]["text"] == "prompt\nRequired JSON schema: {}"
+
+
 def test_failure_in_later_chunk_keeps_the_entire_image(monkeypatch: pytest.MonkeyPatch) -> None:
     requests = endpoint(
         monkeypatch, completion({"remove_ids": [1]}),

@@ -21,6 +21,11 @@ from nekotagger.tag_filters import TagCategory, normalize_tag_name
 from nekotagger.tag_metadata import lookup_category_exclusions
 from nekotagger.types import CategoryProvider, Tagger, TagPrediction, VocabularyProvider
 
+_OPTION_REJECTION_MARKERS = {
+    "response_format": (b"response_format", b"json_schema", b"only text output is supported"),
+    "reasoning_effort": (b"reasoning_effort", b"unknown reasoning effort"),
+}
+
 # These labels need a reference work, production history or identity beyond this image.
 PROTECTED_TAGS = frozenset(
     {
@@ -240,10 +245,7 @@ class VisionReviewer:
                         # Retry without extensions explicitly rejected by this endpoint.
                         rejected = {
                             name
-                            for name, markers in (
-                                ("response_format", (b"response_format", b"json_schema")),
-                                ("reasoning_effort", (b"reasoning_effort",)),
-                            )
+                            for name, markers in _OPTION_REJECTION_MARKERS.items()
                             if name in payload and any(marker in detail for marker in markers)
                         }
                         if rejected:
