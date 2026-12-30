@@ -191,7 +191,11 @@ def observe(
         props[field] = {
             "type": "object",
             "properties": {
-                "seen": {"type": "array", "items": {"type": "string", "enum": words}},
+                "seen": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string", "enum": words},
+                },
                 "evidence": {"type": "string"},
             },
             "required": ["seen", "evidence"],

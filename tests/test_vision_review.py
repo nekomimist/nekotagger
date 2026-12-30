@@ -75,6 +75,22 @@ def truncated(content: str, reason: str = "length") -> Reply:
 LOOP = '{"pose":{"seen":[' + '"PRIVATE",' * 200
 
 
+def test_consensus_requires_nonempty_seen_for_each_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = {
+        "accessories": {"seen": ["none"], "evidence": "装飾品は見当たらない。"},
+        "objects": {"seen": ["window"], "evidence": "窓が見える。"},
+    }
+    requests = endpoint(monkeypatch, completion(answer))
+    reviewer = VisionReviewer("http://vision.test:1234/v1", "qwen4", ())
+    result = observe(reviewer, b"jpeg", list(answer))
+    assert result["accessories"].seen == ("none",)
+    schema = requests[0]["response_format"]["json_schema"]["schema"]
+    for field in answer:
+        seen = schema["properties"][field]["properties"]["seen"]
+        assert seen["minItems"] == 1
+        assert "none" in seen["items"]["enum"]
+
+
 def test_consensus_loop_retries_only_the_instruction_and_logs_no_content(
     monkeypatch: pytest.MonkeyPatch, log_path: Path,
 ) -> None:
