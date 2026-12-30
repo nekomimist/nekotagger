@@ -15,7 +15,7 @@ dependencies = [
     "numpy>=1.26,<3",
     "onnxruntime-gpu[cuda,cudnn]==1.23.2",
     "pillow>=13.0,<14",
-    "pyarrow>=18,<24",
+    "pyarrow>=18,<27",
     "tqdm>=4.66,<5",
 ]
 
